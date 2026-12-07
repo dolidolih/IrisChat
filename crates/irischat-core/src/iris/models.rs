@@ -2,8 +2,112 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{OnceLock, RwLock};
 
 pub const OPEN_CHAT_BIT: i32 = 16384;
+
+static CONFIGURED_EMOTICON_CDN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static DISCOVERED_EMOTICON_CDN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn configured_cdn_lock() -> &'static RwLock<Option<String>> {
+    CONFIGURED_EMOTICON_CDN.get_or_init(|| RwLock::new(None))
+}
+
+fn discovered_cdn_lock() -> &'static RwLock<Option<String>> {
+    DISCOVERED_EMOTICON_CDN.get_or_init(|| RwLock::new(None))
+}
+
+fn normalize_cdn_base(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Sets an explicit user-configured emoticon CDN base URL (e.g. from `config.toml`).
+pub fn set_configured_emoticon_cdn(url: Option<&str>) {
+    let normalized = url.and_then(normalize_cdn_base);
+    if let Ok(mut guard) = configured_cdn_lock().write() {
+        *guard = normalized;
+    }
+}
+
+/// Stores a runtime-discovered or cache-restored emoticon CDN base URL.
+pub fn set_discovered_emoticon_cdn(url: &str) {
+    if let Some(normalized) = normalize_cdn_base(url)
+        && let Ok(mut guard) = discovered_cdn_lock().write()
+        && guard.as_deref() != Some(normalized.as_str())
+    {
+        *guard = Some(normalized);
+    }
+}
+
+/// Inspects any media/avatar URL returned by the Iris server at runtime and derives
+/// the companion `https://item.<cdn_root>/dw` base URL automatically when a matching
+/// CDN host is observed. Returns `Some(base)` when newly discovered or updated.
+pub fn register_media_cdn_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    let host_no_port = host.split(':').next()?.to_ascii_lowercase();
+    let parts: Vec<&str> = host_no_port.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let root = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if !root.ends_with("cdn.net") {
+        return None;
+    }
+    let base = format!("https://item.{root}/dw");
+    if let Ok(mut guard) = discovered_cdn_lock().write() {
+        if guard.as_deref() == Some(base.as_str()) {
+            return None;
+        }
+        *guard = Some(base.clone());
+        return Some(base);
+    }
+    None
+}
+
+/// Returns the active emoticon CDN base URL using precedence:
+/// 1) `IRISCHAT_EMOTICON_CDN` environment variable
+/// 2) User-configured `emoticon_cdn_url` in `AppConfig`
+/// 3) Runtime-discovered (or cache-restored) CDN base from Iris media URLs
+pub fn current_emoticon_cdn() -> Option<String> {
+    if let Ok(env_val) = std::env::var("IRISCHAT_EMOTICON_CDN")
+        && let Some(base) = normalize_cdn_base(&env_val)
+    {
+        return Some(base);
+    }
+    if let Ok(guard) = configured_cdn_lock().read()
+        && let Some(base) = guard.as_ref()
+    {
+        return Some(base.clone());
+    }
+    if let Ok(guard) = discovered_cdn_lock().read()
+        && let Some(base) = guard.as_ref()
+    {
+        return Some(base.clone());
+    }
+    None
+}
+
+/// Resolves an emoticon URL or relative asset path (e.g. `4444960.emot_017.webp`)
+/// into a full HTTP(S) URL if either already absolute or an emoticon CDN base is known.
+pub fn resolve_emoticon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    let base = current_emoticon_cdn()?;
+    Some(format!("{}/{}", base.trim_end_matches('/'), trimmed.trim_start_matches('/')))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomFilter {
@@ -153,7 +257,14 @@ pub enum MessageContent {
     Photo(PhotoItem),
     MultiPhoto(Vec<PhotoItem>),
     ShareCard(Box<ShareCard>),
-    Emoticon { url: Option<String>, alt: String },
+    Emoticon {
+        url: Option<String>,
+        alt: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        is_large: bool,
+    },
     System(String),
     Deleted,
     Other { label: String, text: String },
@@ -199,8 +310,10 @@ impl ChatMessage {
                     first_line_preview(&card.fallback_text, 80)
                 }
             }
-            MessageContent::Emoticon { alt, .. } => {
-                if alt.is_empty() {
+            MessageContent::Emoticon { alt, text, .. } => {
+                if let Some(t) = text.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("(이모티콘) {}", first_line_preview(t, 60))
+                } else if alt.is_empty() {
                     "(이모티콘)".to_string()
                 } else {
                     format!("({alt})")
@@ -229,6 +342,7 @@ impl ChatMessage {
                 .and_then(|b| b.url.clone())
                 .or_else(|| c.header_url.clone())
                 .or_else(|| Some(c.fallback_text.clone())),
+            MessageContent::Emoticon { text: Some(t), .. } if !t.is_empty() => Some(t.clone()),
             _ => None,
         }
     }
@@ -240,6 +354,7 @@ impl ChatMessage {
                 .first()
                 .map(|p| p.thumb_url.clone().unwrap_or_else(|| p.url.clone())),
             MessageContent::ShareCard(c) => c.image_url.clone(),
+            MessageContent::Emoticon { url: Some(u), .. } => resolve_emoticon_url(u),
             _ => None,
         }
     }
@@ -511,11 +626,15 @@ fn parse_content(
         1 | 26 => MessageContent::Text(raw_msg.to_string()),
         2 => {
             if let Some(url) = att.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                register_media_cdn_from_url(url);
                 let thumb_url = att
                     .get("thumbnailUrl")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                    .map(|u| {
+                        register_media_cdn_from_url(u);
+                        u.to_string()
+                    });
                 let width = att.get("w").and_then(Value::as_u64).map(|v| v as u32);
                 let height = att.get("h").and_then(Value::as_u64).map(|v| v as u32);
                 MessageContent::Photo(PhotoItem {
@@ -561,11 +680,15 @@ fn parse_content(
                     if url.is_empty() {
                         return None;
                     }
+                    register_media_cdn_from_url(&url);
                     let thumb_url = thumbs
                         .get(i)
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
+                        .map(|t| {
+                            register_media_cdn_from_url(t);
+                            t.to_string()
+                        });
                     let width = widths.get(i).and_then(Value::as_u64).map(|v| v as u32);
                     let height = heights.get(i).and_then(Value::as_u64).map(|v| v as u32);
                     Some(PhotoItem {
@@ -586,30 +709,43 @@ fn parse_content(
                 MessageContent::MultiPhoto(items)
             }
         }
-        12 | 20 => {
+        12 | 20 | 22 | 25 => {
             let path = att
                 .get("path")
                 .and_then(Value::as_str)
+                .or_else(|| att.get("url").and_then(Value::as_str))
+                .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let url = path.and_then(|p| {
-                if p.starts_with("http://") || p.starts_with("https://") {
-                    Some(p.to_string())
-                } else {
-                    std::env::var("IRISCHAT_EMOTICON_CDN")
-                        .ok()
-                        .filter(|b| !b.trim().is_empty())
-                        .map(|b| {
-                            format!("{}/{}", b.trim_end_matches('/'), p.trim_start_matches('/'))
-                        })
-                }
-            });
+            // Keep the resolved URL if a CDN base is already known; otherwise preserve
+            // the relative path so the UI/media loader can resolve it as soon as the CDN
+            // base is discovered from room/profile/photo URLs.
+            let url = path.map(|p| resolve_emoticon_url(p).unwrap_or_else(|| p.to_string()));
             let alt = att
                 .get("alt")
                 .and_then(Value::as_str)
                 .or_else(|| att.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("이모티콘")
                 .to_string();
-            MessageContent::Emoticon { url, alt }
+            let trimmed_msg = raw_msg.trim();
+            let text = if !trimmed_msg.is_empty()
+                && trimmed_msg != "(이모티콘)"
+                && trimmed_msg != alt
+            {
+                Some(raw_msg.to_string())
+            } else {
+                None
+            };
+            let att_w = att.get("width").and_then(val_as_opt_i64).unwrap_or(0);
+            let att_h = att.get("height").and_then(val_as_opt_i64).unwrap_or(0);
+            let is_large = bt == 25 || att_w >= 500 || att_h >= 500;
+            MessageContent::Emoticon {
+                url,
+                alt,
+                text,
+                is_large,
+            }
         }
         3 => MessageContent::Other {
             label: "동영상".to_string(),
@@ -700,7 +836,10 @@ fn parse_share_card(att: &Value, fallback_msg: &str) -> Option<ShareCard> {
         .and_then(|th| th.get("THU"))
         .and_then(Value::as_str)
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .map(ToString::to_string);
+        .map(|s| {
+            register_media_cdn_from_url(s);
+            s.to_string()
+        });
     let image_width = first_th
         .and_then(|th| th.get("W"))
         .and_then(Value::as_u64)
@@ -1096,6 +1235,87 @@ mod tests {
                 assert_eq!(card.source_icon_url.as_deref(), Some("https://example.com/icon.jpg"));
             }
             other => panic!("expected ShareCard Feed v2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_emoticons_all_types_and_cdn_discovery() {
+        let discovered = register_media_cdn_from_url("https://open.examplecdn.net/room/avatar.png");
+        assert_eq!(discovered.as_deref(), Some("https://item.examplecdn.net/dw"));
+        assert_eq!(
+            resolve_emoticon_url("4444960.emot_017.webp").as_deref(),
+            Some("https://item.examplecdn.net/dw/4444960.emot_017.webp")
+        );
+
+        let emo12 = json!({
+            "msg": "같이 보낸 텍스트",
+            "room": "방",
+            "sender": "유저",
+            "json": {
+                "_id": "301",
+                "id": "3001",
+                "type": "12",
+                "chat_id": "123",
+                "user_id": "777",
+                "message": "같이 보낸 텍스트",
+                "attachment": "{\"path\":\"2221409.emot_028.png\",\"alt\":\"스티커\"}",
+                "created_at": "1796312900",
+                "deleted_at": "0",
+                "v": "{\"origin\":\"MSG\",\"isMine\":false}"
+            }
+        });
+        let m12 = parse_frame(&emo12, 999).unwrap();
+        match m12.content {
+            MessageContent::Emoticon {
+                url,
+                alt,
+                text,
+                is_large,
+            } => {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://item.examplecdn.net/dw/2221409.emot_028.png")
+                );
+                assert_eq!(alt, "스티커");
+                assert_eq!(text.as_deref(), Some("같이 보낸 텍스트"));
+                assert!(!is_large);
+            }
+            other => panic!("expected Emoticon, got {other:?}"),
+        }
+
+        let emo25 = json!({
+            "msg": "",
+            "room": "방",
+            "sender": "유저",
+            "json": {
+                "_id": "302",
+                "id": "3002",
+                "type": "16409",
+                "chat_id": "123",
+                "user_id": "777",
+                "message": "",
+                "attachment": "{\"path\":\"9000639.emot_001.webp\",\"width\":540,\"height\":540,\"alt\":\"큰 이모티콘\"}",
+                "created_at": "1796312901",
+                "deleted_at": "0",
+                "v": "{\"origin\":\"MSG\",\"isMine\":false}"
+            }
+        });
+        let m25 = parse_frame(&emo25, 999).unwrap();
+        match m25.content {
+            MessageContent::Emoticon {
+                url,
+                text,
+                is_large,
+                ..
+            } => {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://item.examplecdn.net/dw/9000639.emot_001.webp")
+                );
+                assert!(text.is_none());
+                assert!(is_large);
+            }
+            other => panic!("expected large Emoticon, got {other:?}"),
         }
     }
 }

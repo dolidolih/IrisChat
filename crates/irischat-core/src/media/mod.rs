@@ -1,8 +1,8 @@
 pub mod cache;
 
 pub use cache::{
-    DecodedImage, MediaCache, MediaKind, cached_media_path_if_exists, decode_image_for_kind,
-    decode_owned_for_kind,
+    DecodedFrame, DecodedImage, MediaCache, MediaKind, cached_media_path_if_exists,
+    decode_image_for_kind, decode_owned_for_kind, unmask_obfuscated_media,
 };
 
 use std::collections::HashMap;

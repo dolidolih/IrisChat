@@ -40,6 +40,14 @@ pub fn render_message_row(
     let group_name: SharedString = format!("msg-row-{}", msg.log_id).into();
     let is_mine = msg.is_mine;
     let is_share_card = matches!(&msg.content, MessageContent::ShareCard(_));
+    let is_pure_emoticon = matches!(
+        &msg.content,
+        MessageContent::Emoticon {
+            url: Some(u),
+            text: None,
+            ..
+        } if irischat_core::iris::resolve_emoticon_url(u).is_some()
+    ) && resolved_quote.is_none();
 
     // Avatar slot (fixed 38px width so continuations align cleanly)
     let avatar_slot = div()
@@ -59,7 +67,7 @@ pub fn render_message_row(
 
     let mut bubble = div().flex().flex_col().gap(px(4.)).min_w_0().max_w(px(540.));
 
-    if is_share_card {
+    if is_share_card || is_pure_emoticon {
         bubble = bubble.p_0();
     } else {
         let bubble_bg = if is_mine {
@@ -334,46 +342,62 @@ pub fn render_message_row(
                 callbacks.on_open_photo.clone(),
             ));
         }
-        MessageContent::Emoticon { url, alt } => {
-            if let Some(u) = url {
-                let emo_img = media_images.peek(u);
-                bubble = bubble.child(
+        MessageContent::Emoticon {
+            url,
+            alt,
+            text,
+            is_large,
+        } => {
+            let resolved_url = url
+                .as_deref()
+                .and_then(irischat_core::iris::resolve_emoticon_url);
+            let emo_size = if *is_large { 172. } else { 132. };
+            if let Some(u) = resolved_url {
+                let emo_img = media_images.peek(&u);
+                let mut emo_col = div().flex().flex_col().gap(px(6.));
+                if is_pure_emoticon {
+                    emo_col = emo_col.items_center();
+                } else {
+                    emo_col = emo_col.items_start();
+                }
+                emo_col = emo_col.child(
                     div()
+                        .w(px(emo_size))
+                        .h(px(emo_size))
                         .flex()
-                        .flex_col()
                         .items_center()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .w(px(116.))
-                                .h(px(116.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when_some(emo_img, |this, arc| {
-                                    this.child(
-                                        img(arc.clone())
-                                            .w(px(116.))
-                                            .h(px(116.))
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                })
-                                .when(emo_img.is_none(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_size(px(theme.small_px))
-                                            .text_color(theme.on_surface_variant)
-                                            .child("😊"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.chip_px))
-                                .text_color(bubble_fg.opacity(0.75))
-                                .child(alt.clone()),
-                        ),
+                        .justify_center()
+                        .when_some(emo_img, |this, arc| {
+                            this.child(
+                                img(arc.clone())
+                                    .id(ElementId::Name(format!("emo-img-{}", msg.log_id).into()))
+                                    .w(px(emo_size))
+                                    .h(px(emo_size))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .when(emo_img.is_none(), |this| {
+                            this.rounded(px(14.))
+                                .bg(theme.surface_container_high.opacity(0.6))
+                                .child(
+                                    div()
+                                        .text_size(px(28.))
+                                        .text_color(theme.on_surface_variant)
+                                        .child("😊"),
+                                )
+                        }),
                 );
+                if let Some(companion) = text.as_deref().filter(|s| !s.trim().is_empty()) {
+                    emo_col = emo_col.child(render_markdown(
+                        format!("msg-emo-txt-{}", msg.log_id),
+                        companion,
+                        theme,
+                        is_mine,
+                        bubble_fg,
+                        theme.base_px,
+                    ));
+                }
+                bubble = bubble.child(emo_col);
             } else {
                 bubble = bubble.child(
                     div()
@@ -387,6 +411,16 @@ pub fn render_message_row(
                         .text_color(bubble_fg)
                         .child(format!("😊 {alt}")),
                 );
+                if let Some(companion) = text.as_deref().filter(|s| !s.trim().is_empty()) {
+                    bubble = bubble.child(render_markdown(
+                        format!("msg-emo-txt-{}", msg.log_id),
+                        companion,
+                        theme,
+                        is_mine,
+                        bubble_fg,
+                        theme.base_px,
+                    ));
+                }
             }
         }
         MessageContent::Other { label, text } => {

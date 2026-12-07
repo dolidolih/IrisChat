@@ -1555,11 +1555,16 @@ pub fn format_message_content(content: &MessageContent) -> String {
             format!("[사진 {}장] {}", items.len(), urls.join(", "))
         }
         MessageContent::ShareCard(card) => format_share_card(card),
-        MessageContent::Emoticon { alt, .. } => {
-            if alt.is_empty() {
+        MessageContent::Emoticon { alt, text, .. } => {
+            let tag = if alt.is_empty() {
                 "[이모티콘]".to_string()
             } else {
                 format!("[이모티콘: {alt}]")
+            };
+            if let Some(t) = text.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("{tag} {t}")
+            } else {
+                tag
             }
         }
         MessageContent::System(s) => format!("[시스템] {s}"),

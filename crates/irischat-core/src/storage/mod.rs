@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::iris::{
     ChatMessage, MessageContent, MessagesPage, QuotedMessage, RoomKind, RoomSummary, UserProfile,
+    current_emoticon_cdn, register_media_cdn_from_url, set_discovered_emoticon_cdn,
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -264,6 +265,16 @@ impl LocalStore {
                 r.get::<_, String>(0)
             })
             .optional()?;
+        if let Some(cdn) = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'emoticon_cdn_base'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            set_discovered_emoticon_cdn(&cdn);
+        }
 
         let mut rooms = Vec::new();
         {
@@ -292,7 +303,11 @@ impl LocalStore {
                 })
             })?;
             for row in rows {
-                rooms.push(row?);
+                let r = row?;
+                if let Some(u) = r.avatar_url.as_deref() {
+                    register_media_cdn_from_url(u);
+                }
+                rooms.push(r);
             }
         }
 
@@ -313,6 +328,9 @@ impl LocalStore {
             })?;
             for row in rows {
                 let (lid, prof) = row?;
+                if let Some(u) = prof.profile_image_url.as_deref() {
+                    register_media_cdn_from_url(u);
+                }
                 own_profiles.insert(lid, prof);
             }
         }
@@ -334,6 +352,9 @@ impl LocalStore {
             })?;
             for row in rows {
                 let prof = row?;
+                if let Some(u) = prof.profile_image_url.as_deref() {
+                    register_media_cdn_from_url(u);
+                }
                 global_profiles.insert(prof.user_id, prof);
             }
         }
@@ -533,6 +554,14 @@ impl LocalStore {
                     now,
                 ])?;
             }
+        }
+
+        if let Some(cdn) = current_emoticon_cdn() {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('emoticon_cdn_base', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![cdn],
+            )?;
         }
 
         tx.commit()?;

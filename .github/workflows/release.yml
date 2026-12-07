@@ -144,7 +144,7 @@ jobs:
   build-macos:
     name: Build macOS (Apple Silicon & Intel)
     needs: verify
-    runs-on: macos-14
+    runs-on: macos-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

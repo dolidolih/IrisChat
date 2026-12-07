@@ -1,13 +1,46 @@
 use gpui_kit::{RenderImage, Window};
-use image::{Frame, ImageFormat, RgbaImage};
-use irischat_core::media::{DecodedImage, LruCache, MediaKind, cache::decode_image_for_kind};
-use smallvec::smallvec;
+use image::{Delay, Frame, ImageFormat, RgbaImage};
+use irischat_core::media::{
+    DecodedImage, LruCache, MediaKind, cache::decode_image_for_kind, unmask_obfuscated_media,
+};
+use smallvec::{SmallVec, smallvec};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Converts a decoded RGBA buffer into a GPUI `RenderImage` (BGRA pixel order).
+/// Converts a decoded RGBA buffer (single or multi-frame animated) into a GPUI `RenderImage`
+/// in BGRA pixel order.
 pub fn decoded_to_render_image(mut img: DecodedImage) -> Option<Arc<RenderImage>> {
+    if !img.frames.is_empty() {
+        let mut gpui_frames: SmallVec<[Frame; 1]> = SmallVec::with_capacity(img.frames.len());
+        for mut f in img.frames {
+            if f.width <= 0 || f.height <= 0 {
+                continue;
+            }
+            let w = f.width as u32;
+            let h = f.height as u32;
+            let Some(expected) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4))
+            else {
+                continue;
+            };
+            if f.rgba.len() < expected {
+                continue;
+            }
+            f.rgba.truncate(expected);
+            for px in f.rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            if let Some(bgra) = RgbaImage::from_raw(w, h, f.rgba) {
+                let delay = Delay::from_numer_denom_ms(f.delay_ms.max(16), 1);
+                gpui_frames.push(Frame::from_parts(bgra, 0, 0, delay));
+            }
+        }
+        if gpui_frames.is_empty() {
+            return None;
+        }
+        return Some(Arc::new(RenderImage::new(gpui_frames)));
+    }
+
     if img.width <= 0 || img.height <= 0 {
         return None;
     }
@@ -37,7 +70,7 @@ pub fn decode_file_to_render_image(
     path: &Path,
     max_dim: Option<u32>,
 ) -> Option<(Arc<RenderImage>, u32, u32)> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = unmask_obfuscated_media(std::fs::read(path).ok()?);
     let dyn_img = image::load_from_memory(&bytes).ok()?;
     let dyn_img = match max_dim {
         Some(limit) if dyn_img.width() > limit || dyn_img.height() > limit => {
@@ -52,6 +85,7 @@ pub fn decode_file_to_render_image(
         width: w as i32,
         height: h as i32,
         rgba: rgba.into_raw(),
+        frames: Vec::new(),
     };
     let render_img = decoded_to_render_image(decoded)?;
     Some((render_img, w, h))

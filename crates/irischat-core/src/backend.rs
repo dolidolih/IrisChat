@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::iris::ws::{WsEvent, spawn_ws_loop};
 use crate::iris::{
     ChatMessage, IrisClient, MessagesPage, RoomSummary, SearchHit, ServerStatus, UserProfile,
-    WsState,
+    WsState, set_configured_emoticon_cdn,
 };
 use crate::media::{DecodedImage, MediaCache, MediaKind};
 use crate::storage::{CachedStartupState, LocalStore};
@@ -121,6 +121,7 @@ pub fn spawn_backend(
     cmd_rx: async_channel::Receiver<UiCommand>,
     event_tx: async_channel::Sender<BackendEvent>,
 ) {
+    set_configured_emoticon_cdn(initial_config.emoticon_cdn_url.as_deref());
     let initial_client = if initial_config.has_iris_url() {
         IrisClient::new(&initial_config.iris_url).ok()
     } else {

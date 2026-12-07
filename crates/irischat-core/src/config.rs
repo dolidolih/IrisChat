@@ -13,6 +13,7 @@ pub const DEFAULT_SIDEBAR_WIDTH: i32 = 310;
 #[serde(default)]
 pub struct AppConfig {
     pub iris_url: String,
+    pub emoticon_cdn_url: Option<String>,
     pub notifications_enabled: bool,
     pub notify_all_rooms: bool,
     pub show_plus_chat_in_regular: bool,
@@ -28,6 +29,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             iris_url: String::new(),
+            emoticon_cdn_url: None,
             notifications_enabled: true,
             notify_all_rooms: true,
             show_plus_chat_in_regular: true,

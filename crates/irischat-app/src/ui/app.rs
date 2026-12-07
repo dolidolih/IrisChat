@@ -1050,12 +1050,14 @@ impl IrisChatApp {
                     }
                 }
                 MessageContent::Emoticon { url: Some(u), .. } => {
-                    self.state.queue_media(
-                        u.clone(),
-                        MediaKind::Thumbnail,
-                        room_gen,
-                        &mut media_to_fetch,
-                    );
+                    if let Some(resolved) = irischat_core::iris::resolve_emoticon_url(u) {
+                        self.state.queue_media(
+                            resolved,
+                            MediaKind::Emoticon,
+                            room_gen,
+                            &mut media_to_fetch,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1370,6 +1372,37 @@ impl IrisChatApp {
                     if let Some(rid) = auto_room {
                         self.open_room(rid, None, false, window, cx);
                     }
+                } else {
+                    // If emoticon CDN was just discovered from room avatars, queue any
+                    // previously unresolved emoticons in the active room right away.
+                    let room_gen = Some(self.state.room_generation);
+                    let mut emo_to_fetch: Vec<QueuedMedia> = Vec::new();
+                    let urls: Vec<String> = self
+                        .state
+                        .messages
+                        .iter()
+                        .filter_map(|m| match &m.content {
+                            MessageContent::Emoticon { url: Some(u), .. } => {
+                                irischat_core::iris::resolve_emoticon_url(u)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for url in urls {
+                        self.state.queue_media(
+                            url,
+                            MediaKind::Emoticon,
+                            room_gen,
+                            &mut emo_to_fetch,
+                        );
+                    }
+                    for (url, kind, generation) in emo_to_fetch {
+                        self.send_cmd(UiCommand::FetchMedia {
+                            url,
+                            kind,
+                            generation,
+                        });
+                    }
                 }
                 cx.notify();
             }
@@ -1438,7 +1471,11 @@ impl IrisChatApp {
                             .items
                             .iter()
                             .zip(self.state.messages.iter())
-                            .all(|(a, b)| a.log_id == b.log_id);
+                            .all(|(a, b)| {
+                                a.log_id == b.log_id
+                                    && a.is_deleted == b.is_deleted
+                                    && a.content == b.content
+                            });
                     if !same_as_current {
                         self.state
                             .replace_messages(page.items, page.has_more, page.next_cursor);
@@ -1642,7 +1679,7 @@ impl IrisChatApp {
                             self.state.requested_media.remove(&(ev_url, MediaKind::Avatar));
                         }
                     }
-                    MediaKind::Thumbnail | MediaKind::InlinePhoto => {
+                    MediaKind::Thumbnail | MediaKind::Emoticon | MediaKind::InlinePhoto => {
                         let evicted = self.state.media_images.insert_and_drop(
                             url,
                             render_img,
@@ -1655,7 +1692,10 @@ impl IrisChatApp {
                                 .remove(&(ev_url.clone(), MediaKind::InlinePhoto));
                             self.state
                                 .requested_media
-                                .remove(&(ev_url, MediaKind::Thumbnail));
+                                .remove(&(ev_url.clone(), MediaKind::Thumbnail));
+                            self.state
+                                .requested_media
+                                .remove(&(ev_url, MediaKind::Emoticon));
                         }
                     }
                     MediaKind::FullLightbox => {}

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_RAM_AVATAR_ENTRIES: usize = 100;
 pub const MAX_RAM_AVATAR_BYTES: usize = 3 * 1024 * 1024; // 3 MB
-pub const MAX_RAM_MEDIA_ENTRIES: usize = 24;
-pub const MAX_RAM_MEDIA_BYTES: usize = 12 * 1024 * 1024; // 12 MB
+pub const MAX_RAM_MEDIA_ENTRIES: usize = 48;
+pub const MAX_RAM_MEDIA_BYTES: usize = 36 * 1024 * 1024; // 36 MB (accommodates animated emoticons)
 pub const MAX_RAM_MESSAGES: usize = 250;
 pub const MAX_GLOBAL_PROFILES: usize = 400;
 pub const MAX_REQUESTED_PROFILES: usize = 400;
@@ -243,7 +243,9 @@ impl AppState {
                 self.requested_media
                     .remove(&(url.clone(), MediaKind::InlinePhoto));
                 self.requested_media
-                    .remove(&(url, MediaKind::Thumbnail));
+                    .remove(&(url.clone(), MediaKind::Thumbnail));
+                self.requested_media
+                    .remove(&(url, MediaKind::Emoticon));
             }
             self.room_profiles
                 .retain(|(rid, _), _| rid == new_room_id);
@@ -342,7 +344,9 @@ impl AppState {
     ) {
         let already_cached = match kind {
             MediaKind::Avatar => self.avatar_images.contains_key(&url),
-            MediaKind::Thumbnail | MediaKind::InlinePhoto => self.media_images.contains_key(&url),
+            MediaKind::Thumbnail | MediaKind::Emoticon | MediaKind::InlinePhoto => {
+                self.media_images.contains_key(&url)
+            }
             MediaKind::FullLightbox => false,
         };
         if !already_cached && self.requested_media.insert((url.clone(), kind)) {

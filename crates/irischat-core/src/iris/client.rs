@@ -170,7 +170,7 @@ impl IrisClient {
                 let preview = match base_type(msg_type) {
                     2 => "사진".to_string(),
                     27 => "사진 묶음".to_string(),
-                    12 | 20 => "(이모티콘)".to_string(),
+                    12 | 20 | 22 | 25 => "(이모티콘)".to_string(),
                     3 => "동영상".to_string(),
                     5 => "음성 메시지".to_string(),
                     6 => "파일".to_string(),
@@ -197,6 +197,9 @@ impl IrisClient {
                     .get("profile_image_url")
                     .and_then(|v| v.clone())
                     .filter(|s| !s.is_empty());
+                if let Some(u) = profile_image_url.as_deref() {
+                    register_media_cdn_from_url(u);
+                }
                 own_profiles.insert(
                     link_id,
                     UserProfile {
@@ -265,6 +268,9 @@ impl IrisClient {
                 .and_then(|v| v.clone())
                 .filter(|s| !s.is_empty())
                 .or(meta_image_url);
+            if let Some(u) = avatar_url.as_deref() {
+                register_media_cdn_from_url(u);
+            }
             let unread_count = row
                 .get("unread_count")
                 .and_then(|v| v.as_deref())
@@ -538,7 +544,10 @@ impl IrisClient {
                 .get("profile_image_url")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(|s| {
+                    register_media_cdn_from_url(s);
+                    s.to_string()
+                });
             own_profiles.insert(
                 link_id,
                 UserProfile {
@@ -593,7 +602,10 @@ impl IrisClient {
                 .get("profile_image_url")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(|s| {
+                    register_media_cdn_from_url(s);
+                    s.to_string()
+                });
             profiles.push(UserProfile {
                 user_id,
                 nickname,
@@ -641,7 +653,10 @@ impl IrisClient {
                 .get("profile_image_url")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(|s| {
+                    register_media_cdn_from_url(s);
+                    s.to_string()
+                });
             profiles.push(UserProfile {
                 user_id,
                 nickname,
@@ -669,7 +684,10 @@ impl IrisClient {
             .get("profile_image_url")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(|s| {
+                register_media_cdn_from_url(s);
+                s.to_string()
+            });
         Ok(UserProfile {
             user_id,
             nickname,
