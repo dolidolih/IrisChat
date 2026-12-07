@@ -1,0 +1,14 @@
+[package]
+name = "irischat-cli"
+version.workspace = true
+edition.workspace = true
+description = "Headless zero-GUI-dependency CLI for IrisChat / Iris"
+
+[[bin]]
+name = "irischat-cli"
+path = "src/main.rs"
+
+[dependencies]
+irischat-core = { path = "../irischat-core" }
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

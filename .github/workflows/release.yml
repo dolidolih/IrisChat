@@ -1,0 +1,280 @@
+name: Release IrisChat (Multi-OS)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Workspace Tests & Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build-linux-windows:
+    name: Build ${{ matrix.name }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (Wayland + X11)
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact_suffix: x86_64-linux
+          - name: Windows x86_64 (DirectX)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_suffix: x86_64-windows
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux GPUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="dist/irischat-${TAG}-${{ matrix.artifact_suffix }}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/irischat" "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/irischat-cli" "${STAGE}/"
+          cp -r assets "${STAGE}/assets"
+          mkdir -p upload
+          tar -C dist -czf "upload/irischat-${TAG}-${{ matrix.artifact_suffix }}.tar.gz" "irischat-${TAG}-${{ matrix.artifact_suffix }}"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $name = "irischat-$tag-${{ matrix.artifact_suffix }}"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "upload" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/irischat.exe" "$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/irischat-cli.exe" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "upload/$name.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_suffix }}
+          path: upload/*
+          if-no-files-found: error
+
+  # macOS runner pool can occasionally experience queue congestion; keep it non-blocking
+  # so Linux & Windows release artifacts publish immediately, while macOS uploads whenever acquired.
+  build-macos:
+    name: Build macOS (Apple Silicon & Intel)
+    needs: verify
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build and package macOS arm64 & x86_64
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          mkdir -p upload
+
+          for ENTRY in "aarch64-apple-darwin:aarch64-macos" "x86_64-apple-darwin:x86_64-macos"; do
+            TARGET="${ENTRY%%:*}"
+            SUFFIX="${ENTRY##*:}"
+            cargo build --release --workspace --target "${TARGET}"
+            STAGE="dist/irischat-${TAG}-${SUFFIX}"
+            APP="${STAGE}/IrisChat.app"
+            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+            cp "target/${TARGET}/release/irischat" "${APP}/Contents/MacOS/irischat"
+            cp "target/${TARGET}/release/irischat" "${STAGE}/irischat"
+            cp "target/${TARGET}/release/irischat-cli" "${STAGE}/irischat-cli"
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0">' \
+              '<dict>' \
+              '  <key>CFBundleDevelopmentRegion</key><string>ko</string>' \
+              '  <key>CFBundleExecutable</key><string>irischat</string>' \
+              '  <key>CFBundleIdentifier</key><string>dev.dolidoli.irischat</string>' \
+              '  <key>CFBundleName</key><string>IrisChat</string>' \
+              '  <key>CFBundleDisplayName</key><string>IrisChat</string>' \
+              '  <key>CFBundlePackageType</key><string>APPL</string>' \
+              "  <key>CFBundleShortVersionString</key><string>${VER}</string>" \
+              "  <key>CFBundleVersion</key><string>${VER}</string>" \
+              '  <key>NSHighResolutionCapable</key><true/>' \
+              '</dict>' \
+              '</plist>' > "${APP}/Contents/Info.plist"
+            tar -C dist -czf "upload/irischat-${TAG}-${SUFFIX}.tar.gz" "irischat-${TAG}-${SUFFIX}"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: upload/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-linux-windows, build-macos]
+    if: always() && needs.verify.result == 'success' && needs.build-linux-windows.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum irischat-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          python3 - "${TAG}" <<'PY'
+          import sys, textwrap
+          tag = sys.argv[1]
+          notes = f"""## IrisChat {tag} (Native GPUI Cross-Platform)
+
+          Native GPU-accelerated desktop messenger & headless CLI client for **Iris** servers, powered by Rust and GPUI (`gpui-kit`), supporting **Linux (Wayland + X11)**, **Windows (DirectX)**, and **macOS (Metal)**.
+
+          ### Highlights
+          - **Cross-platform native workspace**: `irischat-core`, `irischat-app` (`irischat` GUI + CLI), and `irischat-cli` (standalone headless CLI).
+          - **Responsive desktop ↔ mobile layout**: Draggable sidebar divider (`220–520px`, persisted) with automatic 2-page mobile navigation stack (`<= 700px` or sidebar toggle).
+          - **Virtualized chat timeline**: Tail-following list with scroll-anchored auto-load of older messages, date dividers, same-sender/minute grouping, floating `↓ 최신 메시지` button, and bounded memory caps.
+          - **Rich message rendering**: Chat-safe Markdown (selectable text + clickable URLs), 500+ char message folding with standalone `전체보기` window, quoted replies with thumbnail & context jump + highlight/shake animation, photos & 2-col multi-photo grids, rich share cards, emoticons.
+          - **IME-safe multiline composer**: `Enter` to send / `Shift+Enter` newline, reply banner, native file picker, and `Ctrl/Cmd+V` clipboard image & file paste.
+          - **Zoomable native image viewer**: `20%–800%` zoom, Fit ↔ 100% toggle, cursor-anchored `Ctrl+Scroll`, drag-to-pan, double-click zoom, native save dialog, and header close (`×`) button.
+          - **Search, Settings & App Controls**: Global/room search (`Ctrl/Cmd+K`, `Ctrl/Cmd+F`), Settings (`Ctrl/Cmd+,`) with connection test, and menu `종료` (`Ctrl/Cmd+Q`).
+          - **Lightweight memory management**: Explicit GPU atlas texture eviction (`window.drop_image`) + Linux glibc `mallopt` / `malloc_trim(0)`.
+          """
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent(notes))
+          PY
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "IrisChat ${TAG}" --notes-file release-notes.md
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "IrisChat ${TAG}" \
+              --notes-file release-notes.md
+          fi

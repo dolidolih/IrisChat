@@ -1,0 +1,9 @@
+pub mod app;
+pub mod avatar;
+pub mod chat_view;
+pub mod full_message_dialog;
+pub mod lightbox;
+pub mod message_row;
+pub mod search_dialog;
+pub mod settings_dialog;
+pub mod sidebar;

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=IrisChat
+GenericName=IrisChat Messenger
+Comment=Modern cross-platform native GPUI messenger client for Iris
+Exec=irischat
+Icon=dev.dolidoli.irischat
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=dev.dolidoli.irischat
+StartupNotify=true

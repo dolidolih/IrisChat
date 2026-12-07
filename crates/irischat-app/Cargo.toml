@@ -1,0 +1,23 @@
+[package]
+name = "irischat-app"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "irischat"
+path = "src/main.rs"
+
+[dependencies]
+irischat-core = { path = "../irischat-core" }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+smallvec = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+async-channel = "2"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+directories = "6"

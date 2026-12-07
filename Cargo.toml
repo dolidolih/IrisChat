@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/irischat-core",
+    "crates/irischat-cli",
+    "crates/irischat-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "Modern cross-platform native GPUI messenger & CLI for Iris"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
