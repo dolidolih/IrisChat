@@ -1,153 +1,63 @@
 use crate::theme::UiTheme;
-use gpui_kit::{
-    AnyElement, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText,
-    IntoElement, ParentElement, SharedString, StrikethroughStyle, Styled, StyledText,
-    UnderlineStyle, base::SelectableText, div, px,
-};
 use irischat_core::formatting::{MdBlock, MdSpan, parse_markdown_blocks};
-use std::ops::Range;
+use rune::{Color, Cursor, El, Link, Span, col, el, rich, row, text};
 
-/// Renders a chat message body using the exact same Markdown parser as `main`
-/// (`irischat_core::formatting`), producing selectable text and clickable URLs.
+/// Renders Korean-safe chat Markdown (`parse_markdown_blocks`) using Rune's native `rich(...)`
+/// spans, inline links (`El::link` + `El::on_link`), selectable text, and styled code blocks.
 pub fn render_markdown(
-    id_prefix: impl Into<SharedString>,
-    raw: &str,
+    key_prefix: impl Into<String>,
+    src: &str,
     theme: &UiTheme,
     is_mine: bool,
-    base_color: Hsla,
-    font_size_px: f32,
-) -> AnyElement {
-    let prefix: SharedString = id_prefix.into();
-    let blocks = parse_markdown_blocks(raw);
-    let link_color = theme.link_color_for_bubble(is_mine);
-    let code_bg = theme.code_bg_for_bubble(is_mine);
-
-    let mut container = div().flex().flex_col().gap(px(4.)).min_w_0();
+    fg: Color,
+    font_px: f32,
+) -> El {
+    let prefix = key_prefix.into();
+    let blocks = parse_markdown_blocks(src);
+    let mut root = col().key(prefix.clone()).min_w(0.0).gap(6.0);
 
     for (bi, block) in blocks.into_iter().enumerate() {
-        let block_id = ElementId::Name(format!("{prefix}-b-{bi}").into());
+        let block_key = format!("{prefix}-b{bi}");
         match block {
-            MdBlock::Heading { level, spans } => {
-                let heading_size = match level {
-                    1 => font_size_px * 1.28,
-                    2 => font_size_px * 1.18,
-                    3 => font_size_px * 1.10,
-                    _ => font_size_px * 1.04,
-                };
-                let el = render_inline_spans(
-                    block_id,
-                    &spans,
-                    base_color,
-                    link_color,
-                    code_bg,
-                    heading_size,
-                    true,
-                );
-                container = container.child(div().pt(px(2.)).child(el));
-            }
-            MdBlock::Paragraph(spans) => {
-                container = container.child(render_inline_spans(
-                    block_id,
-                    &spans,
-                    base_color,
-                    link_color,
-                    code_bg,
-                    font_size_px,
-                    false,
+            MdBlock::Paragraph(inlines) => {
+                root = root.child(render_inlines(
+                    block_key, &inlines, theme, is_mine, fg, font_px, false,
                 ));
             }
-            MdBlock::CodeBlock { lang, lines } => {
-                let code = lines.join("\n");
-                let block_bg = if is_mine {
-                    theme.surface.opacity(0.34)
-                } else {
-                    theme.surface_container.opacity(0.95)
+            MdBlock::Heading { level, spans } => {
+                let scale = match level {
+                    1 => 1.24,
+                    2 => 1.14,
+                    _ => 1.06,
                 };
-                let border_col = theme.outline_variant.opacity(0.35);
-                let mut code_box = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(block_bg)
-                    .border_1()
-                    .border_color(border_col)
-                    .min_w_0();
-                if let Some(lang_name) = lang {
-                    code_box = code_box.child(
-                        div()
-                            .text_size(px(theme.tiny_px))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.on_surface_variant)
-                            .child(lang_name),
-                    );
-                }
-                let code_id = ElementId::Name(format!("{prefix}-code-{bi}").into());
-                code_box = code_box.child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_size(px((font_size_px - 1.0).max(11.0)))
-                        .text_color(base_color)
-                        .child(SelectableText::new(code_id, code)),
-                );
-                container = container.child(code_box);
-            }
-            MdBlock::Blockquote(spans) => {
-                let quote_color = base_color.opacity(0.84);
-                let el = render_inline_spans(
-                    block_id,
-                    &spans,
-                    quote_color,
-                    link_color,
-                    code_bg,
-                    font_size_px,
-                    false,
-                );
-                container = container.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
-                        .pl(px(8.))
-                        .py(px(2.))
-                        .border_l_2()
-                        .border_color(if is_mine {
-                            theme.on_secondary_container.opacity(0.6)
-                        } else {
-                            theme.primary
-                        })
-                        .min_w_0()
-                        .child(div().flex_1().min_w_0().child(el)),
-                );
+                let h_px = (font_px * scale).round();
+                root = root.child(render_inlines(
+                    block_key, &spans, theme, is_mine, fg, h_px, true,
+                ));
             }
             MdBlock::UnorderedItem { indent, spans } => {
-                let extra_indent = (indent.len() as f32 * 6.0).min(36.0);
-                let el = render_inline_spans(
-                    block_id,
-                    &spans,
-                    base_color,
-                    link_color,
-                    code_bg,
-                    font_size_px,
-                    false,
-                );
-                container = container.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(6.))
-                        .pl(px(2.0 + extra_indent))
-                        .min_w_0()
+                let indent_px = (indent.len() as f32) * 6.0;
+                root = root.child(
+                    row()
+                        .key(block_key.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .pl(indent_px)
+                        .gap(6.0)
                         .child(
-                            div()
-                                .text_size(px(font_size_px))
-                                .text_color(base_color.opacity(0.85))
-                                .child("•"),
+                            text("•")
+                                .font(theme.style(font_px, 600.0))
+                                .color(fg.alpha(0.75)),
                         )
-                        .child(div().flex_1().min_w_0().child(el)),
+                        .child(el().grow(1.0).shrink().min_w(0.0).child(render_inlines(
+                            format!("{block_key}-t"),
+                            &spans,
+                            theme,
+                            is_mine,
+                            fg,
+                            font_px,
+                            false,
+                        ))),
                 );
             }
             MdBlock::OrderedItem {
@@ -155,228 +65,253 @@ pub fn render_markdown(
                 number,
                 spans,
             } => {
-                let extra_indent = (indent.len() as f32 * 6.0).min(36.0);
-                let el = render_inline_spans(
-                    block_id,
-                    &spans,
-                    base_color,
-                    link_color,
-                    code_bg,
-                    font_size_px,
-                    false,
-                );
-                container = container.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(6.))
-                        .pl(px(2.0 + extra_indent))
-                        .min_w_0()
+                let indent_px = (indent.len() as f32) * 6.0;
+                root = root.child(
+                    row()
+                        .key(block_key.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .pl(indent_px)
+                        .gap(6.0)
                         .child(
-                            div()
-                                .text_size(px(font_size_px))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(base_color.opacity(0.85))
-                                .child(format!("{number}.")),
+                            text(format!("{number}."))
+                                .font(theme.style(font_px, 600.0))
+                                .color(fg.alpha(0.75)),
                         )
-                        .child(div().flex_1().min_w_0().child(el)),
+                        .child(el().grow(1.0).shrink().min_w(0.0).child(render_inlines(
+                            format!("{block_key}-t"),
+                            &spans,
+                            theme,
+                            is_mine,
+                            fg,
+                            font_px,
+                            false,
+                        ))),
                 );
             }
-            MdBlock::HorizontalRule => {
-                container = container.child(
-                    div()
+            MdBlock::Blockquote(spans) => {
+                root = root.child(
+                    col()
+                        .key(block_key.clone())
                         .w_full()
-                        .h(px(1.))
-                        .my(px(4.))
-                        .bg(base_color.opacity(0.20)),
+                        .min_w(0.0)
+                        .pl(10.0)
+                        .py(3.0)
+                        .border_sides([0.0, 0.0, 0.0, 2.5], theme.primary.alpha(0.70))
+                        .child(render_inlines(
+                            format!("{block_key}-q"),
+                            &spans,
+                            theme,
+                            is_mine,
+                            fg.alpha(0.85),
+                            font_px,
+                            false,
+                        )),
+                );
+            }
+            MdBlock::CodeBlock { lang, lines } => {
+                let code_bg = theme.code_bg_for_bubble(is_mine);
+                let code = lines.join("\n");
+                let mut box_col = col()
+                    .key(block_key.clone())
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(4.0)
+                    .radius(8.0)
+                    .fill(code_bg)
+                    .border(1.0, theme.outline_variant.alpha(0.30));
+
+                if let Some(lang) = lang.filter(|l| !l.trim().is_empty()) {
+                    box_col = box_col.child(
+                        text(lang)
+                            .font(theme.mono_style((font_px - 2.5).max(10.0)))
+                            .color(fg.alpha(0.65)),
+                    );
+                }
+
+                box_col = box_col.child(
+                    text(code)
+                        .key(format!("{block_key}-code"))
+                        .font(theme.mono_style((font_px - 1.0).max(11.0)))
+                        .color(fg)
+                        .wrap()
+                        .selectable(true),
+                );
+                root = root.child(box_col);
+            }
+            MdBlock::HorizontalRule => {
+                root = root.child(
+                    el().key(block_key)
+                        .w_full()
+                        .h(1.0)
+                        .my(2.0)
+                        .fill(fg.alpha(0.22)),
                 );
             }
         }
     }
 
-    container.into_any_element()
+    root
 }
 
-#[derive(Clone, Copy, Default)]
-struct SpanStyleFlags {
+#[derive(Clone, Copy)]
+struct InlineCtx {
     bold: bool,
     italic: bool,
     strike: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flatten_spans(
-    spans: &[MdSpan],
-    flags: SpanStyleFlags,
-    link_color: Hsla,
-    code_bg: Hsla,
-    plain: &mut String,
-    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
-    link_ranges: &mut Vec<Range<usize>>,
-    link_urls: &mut Vec<String>,
-) {
-    for span in spans {
-        match span {
-            MdSpan::Text(t) => {
-                let start = plain.len();
-                plain.push_str(t);
-                let end = plain.len();
-                if end > start && (flags.bold || flags.italic || flags.strike) {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            font_weight: flags.bold.then_some(FontWeight::BOLD),
-                            font_style: flags.italic.then_some(FontStyle::Italic),
-                            strikethrough: flags.strike.then_some(StrikethroughStyle {
-                                thickness: px(1.),
-                                color: None,
-                            }),
-                            ..Default::default()
-                        },
-                    ));
+fn render_inlines(
+    key: String,
+    inlines: &[MdSpan],
+    theme: &UiTheme,
+    is_mine: bool,
+    fg: Color,
+    font_px: f32,
+    force_bold: bool,
+) -> El {
+    let link_color = theme.link_color_for_bubble(is_mine);
+    let code_bg = theme.code_bg_for_bubble(is_mine);
+
+    struct WalkEnv {
+        fg: Color,
+        link_color: Color,
+        code_bg: Color,
+        font_px: f32,
+        full: String,
+        spans: Vec<Span>,
+        links: Vec<Link>,
+    }
+
+    fn walk(nodes: &[MdSpan], ctx: InlineCtx, env: &mut WalkEnv) {
+        for node in nodes {
+            match node {
+                MdSpan::Text(s) => {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let start = env.full.len();
+                    env.full.push_str(s);
+                    let end = env.full.len();
+                    if ctx.bold || ctx.italic || ctx.strike {
+                        let mut span = Span::new(start, end);
+                        if ctx.bold {
+                            span = span.weight(700.0);
+                        }
+                        if ctx.italic {
+                            span = span.italic();
+                        }
+                        if ctx.strike {
+                            span = span.color(env.fg.alpha(0.55));
+                        }
+                        env.spans.push(span);
+                    }
                 }
-            }
-            MdSpan::Bold(children) => {
-                let mut next = flags;
-                next.bold = true;
-                flatten_spans(
-                    children,
-                    next,
-                    link_color,
-                    code_bg,
-                    plain,
-                    highlights,
-                    link_ranges,
-                    link_urls,
-                );
-            }
-            MdSpan::Italic(children) => {
-                let mut next = flags;
-                next.italic = true;
-                flatten_spans(
-                    children,
-                    next,
-                    link_color,
-                    code_bg,
-                    plain,
-                    highlights,
-                    link_ranges,
-                    link_urls,
-                );
-            }
-            MdSpan::Strike(children) => {
-                let mut next = flags;
-                next.strike = true;
-                flatten_spans(
-                    children,
-                    next,
-                    link_color,
-                    code_bg,
-                    plain,
-                    highlights,
-                    link_ranges,
-                    link_urls,
-                );
-            }
-            MdSpan::Code(t) => {
-                let start = plain.len();
-                plain.push_str(t);
-                let end = plain.len();
-                if end > start {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            background_color: Some(code_bg),
-                            font_weight: flags.bold.then_some(FontWeight::BOLD),
-                            font_style: flags.italic.then_some(FontStyle::Italic),
-                            strikethrough: flags.strike.then_some(StrikethroughStyle {
-                                thickness: px(1.),
-                                color: None,
-                            }),
-                            ..Default::default()
-                        },
-                    ));
+                MdSpan::Code(code) => {
+                    let start = env.full.len();
+                    env.full.push_str(code);
+                    let end = env.full.len();
+                    env.spans.push(
+                        Span::new(start, end)
+                            .mono()
+                            .size((env.font_px - 1.0).max(11.0))
+                            .color(env.fg)
+                            .bg(env.code_bg, 3.0),
+                    );
                 }
-            }
-            MdSpan::Link { label, url } => {
-                let start = plain.len();
-                plain.push_str(label);
-                let end = plain.len();
-                if end > start {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(link_color),
-                            font_weight: flags.bold.then_some(FontWeight::BOLD),
-                            font_style: flags.italic.then_some(FontStyle::Italic),
-                            underline: Some(UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(link_color),
-                                wavy: false,
-                            }),
-                            ..Default::default()
+                MdSpan::Link { label, url } => {
+                    let display = if label.is_empty() { url } else { label };
+                    let start = env.full.len();
+                    env.full.push_str(display);
+                    let end = env.full.len();
+                    let mut span = Span::new(start, end)
+                        .color(env.link_color)
+                        .underline(env.link_color);
+                    if ctx.bold {
+                        span = span.weight(700.0);
+                    }
+                    if ctx.italic {
+                        span = span.italic();
+                    }
+                    env.spans.push(span);
+                    env.links.push(Link::new(start..end, url.clone()));
+                }
+                MdSpan::Bold(children) => {
+                    walk(children, InlineCtx { bold: true, ..ctx }, env);
+                }
+                MdSpan::Italic(children) => {
+                    walk(
+                        children,
+                        InlineCtx {
+                            italic: true,
+                            ..ctx
                         },
-                    ));
-                    link_ranges.push(start..end);
-                    link_urls.push(url.clone());
+                        env,
+                    );
+                }
+                MdSpan::Strike(children) => {
+                    walk(
+                        children,
+                        InlineCtx {
+                            strike: true,
+                            ..ctx
+                        },
+                        env,
+                    );
                 }
             }
         }
     }
-}
 
-fn render_inline_spans(
-    id: ElementId,
-    spans: &[MdSpan],
-    base_color: Hsla,
-    link_color: Hsla,
-    code_bg: Hsla,
-    font_size_px: f32,
-    force_bold: bool,
-) -> AnyElement {
-    let mut plain = String::new();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut link_ranges: Vec<Range<usize>> = Vec::new();
-    let mut link_urls: Vec<String> = Vec::new();
-
-    flatten_spans(
-        spans,
-        SpanStyleFlags::default(),
+    let mut env = WalkEnv {
+        fg,
         link_color,
         code_bg,
-        &mut plain,
-        &mut highlights,
-        &mut link_ranges,
-        &mut link_urls,
-    );
-
-    let wrapper = div()
-        .text_size(px(font_size_px))
-        .line_height(px((font_size_px * 1.42).round()))
-        .text_color(base_color)
-        .min_w_0();
-    let wrapper = if force_bold {
-        wrapper.font_weight(FontWeight::BOLD)
-    } else {
-        wrapper
+        font_px,
+        full: String::new(),
+        spans: Vec::new(),
+        links: Vec::new(),
     };
 
-    if link_ranges.is_empty() {
-        wrapper
-            .child(SelectableText::new(id, plain).highlights(highlights))
-            .into_any_element()
+    walk(
+        inlines,
+        InlineCtx {
+            bold: force_bold,
+            italic: false,
+            strike: false,
+        },
+        &mut env,
+    );
+
+    let full = env.full;
+    let spans = env.spans;
+    let links = env.links;
+
+    let mut out = if spans.is_empty() {
+        text(full)
     } else {
-        let styled = StyledText::new(plain).with_highlights(highlights);
-        wrapper
-            .child(InteractiveText::new(id, styled).on_click(
-                link_ranges,
-                move |range_idx, _window, cx| {
-                    if let Some(url) = link_urls.get(range_idx) {
-                        cx.open_url(url);
-                    }
-                },
-            ))
-            .into_any_element()
+        rich(full, spans)
+    };
+    out = out
+        .key(key)
+        .min_w(0.0)
+        .font(theme.style(font_px, if force_bold { 700.0 } else { 400.0 }))
+        .color(fg)
+        .wrap()
+        .selectable(true);
+
+    if !links.is_empty() {
+        for link in links {
+            out = out.link(link);
+        }
+        out = out
+            .cursor(Cursor::Pointer)
+            .on_link(|_: &mut crate::ui::app::IrisChatApp, url: &str, tx: &mut rune::Tx| {
+                let _ = tx.open_url(url);
+            });
     }
+
+    out
 }

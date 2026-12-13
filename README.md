@@ -1,8 +1,8 @@
 # IrisChat
 
-A fast, lightweight, cross-platform native **GPUI** desktop messenger and headless CLI client for **Iris** servers.
+A fast, lightweight, cross-platform native **Rune** desktop messenger and headless CLI client for **Iris** servers.
 
-Built in Rust with [`gpui-kit`](https://github.com/longbridge/gpui-kit) for native GPU-accelerated rendering across **Linux (Wayland & X11)**, **macOS (Metal)**, and **Windows (DirectX)**.
+Built in Rust with [`anomalyco/rune`](https://github.com/anomalyco/rune) for native GPU-accelerated rendering across **Linux (Wayland & X11)**, **macOS (Metal)**, and **Windows (DirectX)**.
 
 ---
 
@@ -105,7 +105,7 @@ cargo build --release --workspace
 ```
 
 Compiled binaries:
-- `target/release/irischat` — Native GPUI desktop app (+ CLI subcommands)
+- `target/release/irischat` — Native Rune desktop app (+ CLI subcommands)
 - `target/release/irischat-cli` — Standalone zero-GUI headless CLI
 
 ---
@@ -113,7 +113,7 @@ Compiled binaries:
 ## Workspace Layout
 
 - `crates/irischat-core` — Shared Iris HTTP/WebSocket client, SQLite cache, media pipeline, formatting/Markdown parser, notifications, theme watcher, and CLI
-- `crates/irischat-app` — Native GPUI desktop application (`irischat`)
+- `crates/irischat-app` — Native Rune desktop application (`irischat`)
 - `crates/irischat-cli` — Standalone headless CLI (`irischat-cli`)
 - `assets/` — Desktop entry and scalable/hicolor application icons (`dev.dolidoli.irischat`)
 

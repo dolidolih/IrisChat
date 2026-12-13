@@ -9,28 +9,49 @@ mod theme;
 mod ui;
 
 use crate::allocator::configure_allocator;
-use crate::assets::AppAssets;
-use crate::ui::app::{IrisChatApp, register_keybindings};
+use crate::theme::{DEFAULT_MONO_FAMILIES, DEFAULT_SANS_FAMILIES};
+use crate::ui::app::{IrisChatApp, apply_demo_scene, apply_demo_settings_scene};
 use clap::Parser;
-use gpui_kit::{
-    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
 use irischat_core::backend::{BackendEvent, UiCommand, spawn_backend};
 use irischat_core::cli::{self, Cli};
-use irischat_core::config::{AppConfig, normalize_base_url};
+use irischat_core::config::{APP_ID, AppConfig, normalize_base_url};
+use rune::AppSpec;
 use std::io::Write;
 use tracing::{error, info};
 
 fn main() {
     configure_allocator();
 
-    let mut parsed = Cli::parse();
-    if let Some(command) = parsed.command.take() {
-        if let Err(err) = cli::run(parsed, command) {
-            eprintln!("오류: {err:#}");
-            std::process::exit(1);
+    let raw_args: Vec<String> = std::env::args().collect();
+    let is_rune_tooling = raw_args.iter().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--scene"
+                | "--tree"
+                | "--size"
+                | "--script"
+                | "--list-scenes"
+                | "--list-windows"
+                | "--window"
+        )
+    });
+
+    let mut url_override: Option<String> = None;
+    if !is_rune_tooling {
+        let mut parsed = Cli::parse();
+        if let Some(command) = parsed.command.take() {
+            if let Err(err) = cli::run(parsed, command) {
+                eprintln!("오류: {err:#}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        url_override = parsed
+            .url
+            .as_deref()
+            .map(normalize_base_url)
+            .filter(|u| !u.is_empty());
     }
 
     tracing_subscriber::fmt()
@@ -43,17 +64,12 @@ fn main() {
     install_panic_hook();
 
     let mut config = AppConfig::load();
-    if let Some(url_override) = parsed
-        .url
-        .as_deref()
-        .map(normalize_base_url)
-        .filter(|u| !u.is_empty())
-    {
-        config.iris_url = url_override;
+    if let Some(url) = url_override {
+        config.iris_url = url;
     }
 
     info!(
-        "Starting IrisChat GPUI v{} (iris_url={:?})",
+        "Starting IrisChat Rune v{} (iris_url={:?})",
         env!("CARGO_PKG_VERSION"),
         config.iris_url
     );
@@ -68,40 +84,36 @@ fn main() {
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<UiCommand>();
     let (event_tx, event_rx) = async_channel::unbounded::<BackendEvent>();
 
-    spawn_backend(&rt, &config, cmd_rx, event_tx);
+    if !is_rune_tooling {
+        spawn_backend(&rt, &config, cmd_rx, event_tx);
+    }
 
-    // Keep Tokio runtime alive for the entire lifetime of the GPUI app loop
+    let rt_handle = rt.handle().clone();
+    // Keep Tokio runtime alive for the entire lifetime of the Rune app loop.
     let _rt_guard = rt;
 
-    gpui_kit::application()
-        .with_assets(AppAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            register_keybindings(cx);
+    let mut spec = AppSpec::without_init("IrisChat", (1140.0, 780.0), IrisChatApp::view);
+    spec.min_size = Some((340.0, 460.0));
+    spec.families = (DEFAULT_SANS_FAMILIES, DEFAULT_MONO_FAMILIES);
+    spec.setup = Some(IrisChatApp::setup);
+    spec.poll = Some(IrisChatApp::poll);
+    spec.scenes = &[
+        ("demo", apply_demo_scene),
+        ("demo-settings", apply_demo_settings_scene),
+    ];
 
-            let bounds = Bounds::centered(None, size(px(1140.), px(780.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("IrisChat".into()),
-                    ..Default::default()
-                }),
-                app_id: Some(irischat_core::config::APP_ID.to_string()),
-                window_min_size: Some(size(px(340.), px(460.))),
-                ..Default::default()
-            };
+    let mut app = spec
+        .with_init(move || IrisChatApp::new(config, cmd_tx, event_rx, rt_handle))
+        .app_id(APP_ID)
+        .on_key_capture(IrisChatApp::on_key_capture)
+        .on_window_event(IrisChatApp::on_window_event);
 
-            let cfg = config.clone();
-            let tx = cmd_tx.clone();
-            let rx = event_rx.clone();
+    if !is_rune_tooling {
+        // Prevent Rune's internal arg parser from tripping on irischat's `--url` flag.
+        app = app.args(raw_args.into_iter().take(1));
+    }
 
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| IrisChatApp::new(cfg, tx, rx, window, cx))
-            })
-            .detach_and_log_err(cx);
-
-            cx.activate(true);
-        });
+    app.run();
 }
 
 fn install_panic_hook() {

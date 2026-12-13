@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux GPUI system libraries
+      - name: Install Linux Rune system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -79,7 +79,7 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux GPUI system libraries
+      - name: Install Linux Rune system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -252,19 +252,19 @@ jobs:
           python3 - "${TAG}" <<'PY'
           import sys, textwrap
           tag = sys.argv[1]
-          notes = f"""## IrisChat {tag} (Native GPUI Cross-Platform)
+          notes = f"""## IrisChat {tag} (Native Rune Cross-Platform)
 
-          Native GPU-accelerated desktop messenger & headless CLI client for **Iris** servers, powered by Rust and GPUI (`gpui-kit`), supporting **Linux (Wayland + X11)**, **Windows (DirectX)**, and **macOS (Metal)**.
+          Native GPU-accelerated desktop messenger & headless CLI client for **Iris** servers, powered by Rust and **Rune** (`anomalyco/rune`), supporting **Linux (Wayland + X11)**, **Windows (DirectX)**, and **macOS (Metal)**.
 
           ### Highlights
           - **Cross-platform native workspace**: `irischat-core`, `irischat-app` (`irischat` GUI + CLI), and `irischat-cli` (standalone headless CLI).
           - **Responsive desktop ↔ mobile layout**: Draggable sidebar divider (`220–520px`, persisted) with automatic 2-page mobile navigation stack (`<= 700px` or sidebar toggle).
-          - **Virtualized chat timeline**: Tail-following list with scroll-anchored auto-load of older messages, date dividers, same-sender/minute grouping, floating `↓ 최신 메시지` button, and bounded memory caps.
-          - **Rich message rendering**: Chat-safe Markdown (selectable text + clickable URLs), 500+ char message folding with standalone `전체보기` window, quoted replies with thumbnail & context jump + highlight/shake animation, photos & 2-col multi-photo grids, rich share cards, emoticons.
-          - **IME-safe multiline composer**: `Enter` to send / `Shift+Enter` newline, reply banner, native file picker, and `Ctrl/Cmd+V` clipboard image & file paste.
-          - **Zoomable native image viewer**: `20%–800%` zoom, Fit ↔ 100% toggle, cursor-anchored `Ctrl+Scroll`, drag-to-pan, double-click zoom, native save dialog, and header close (`×`) button.
+          - **Bottom-anchored chat timeline**: Tail-following scroll with auto-load of older messages, date dividers, same-sender/minute grouping, floating `↓ 최신 메시지` button, and bounded memory caps.
+          - **Rich message rendering**: Chat-safe Markdown (selectable text + clickable URLs), 500+ char message folding with standalone `전체보기` window, quoted replies with thumbnail & context jump + highlight/shake animation, photos & 1–9 multi-photo grids, rich share cards, and static + streaming animated WebP/GIF emoticons.
+          - **Native IME multiline composer**: `Enter` to send / `Shift+Enter` newline, reply banner, native file picker, drag-and-drop image attach, and `Ctrl/Cmd+V` clipboard image & file paste.
+          - **Zoomable native image viewer**: `20%–800%` zoom, Fit ↔ 100% toggle, wheel zoom, drag-to-pan, clipboard image copy, native save dialog, and header close (`×`) button.
           - **Search, Settings & App Controls**: Global/room search (`Ctrl/Cmd+K`, `Ctrl/Cmd+F`), Settings (`Ctrl/Cmd+,`) with connection test, and menu `종료` (`Ctrl/Cmd+Q`).
-          - **Lightweight memory management**: Explicit GPU atlas texture eviction (`window.drop_image`) + Linux glibc `mallopt` / `malloc_trim(0)`.
+          - **Lightweight memory management**: Bounded LRU GPU atlas caches + streaming emoticon animation + Linux glibc `mallopt` / `malloc_trim(0)`.
           """
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(notes))

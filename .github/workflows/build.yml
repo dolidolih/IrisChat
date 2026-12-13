@@ -31,7 +31,7 @@ jobs:
         with:
           components: clippy
 
-      - name: Install Linux GPUI system libraries (Wayland + X11 + Vulkan)
+      - name: Install Linux Rune system libraries (Wayland + X11 + Vulkan)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update

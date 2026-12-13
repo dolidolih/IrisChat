@@ -1,6 +1,5 @@
-use crate::images::RenderImageCache;
+use crate::images::RuneImageCache;
 use crate::theme::UiTheme;
-use gpui_kit::{RenderImage, Window};
 use irischat_core::config::{AppConfig, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 use irischat_core::formatting::{format_date_divider, format_date_key};
 use irischat_core::iris::{
@@ -8,6 +7,7 @@ use irischat_core::iris::{
 };
 use irischat_core::media::MediaKind;
 use irischat_core::theme::AppTheme;
+use rune::{Image, Waker};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ pub struct PendingAttachment {
     pub id: u64,
     pub name: String,
     pub bytes: Vec<u8>,
-    pub thumb: Option<Arc<RenderImage>>,
+    pub thumb: Option<Image>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +111,9 @@ pub struct AppState {
     /// Own per-open-link profiles from `db2.open_profile`.
     pub own_open_profiles: HashMap<i64, UserProfile>,
 
-    /// GPU-backed image LRU caches (evictions explicitly dropped from GPUI atlas).
-    pub avatar_images: RenderImageCache,
-    pub media_images: RenderImageCache,
+    /// GPU-backed image LRU caches (evictions drop `rune::Image` handles automatically).
+    pub avatar_images: RuneImageCache,
+    pub media_images: RuneImageCache,
 
     pub requested_profiles: HashSet<i64>,
     pub requested_quote_logs: HashSet<i64>,
@@ -125,14 +125,17 @@ pub struct AppState {
     pub pending_highlight: Option<(String, i64)>,
 
     pub highlight_msg_id: Option<i64>,
+    pub highlight_expires_at: Option<f64>,
     pub shake_msg_id: Option<i64>,
-    pub shake_started_at: Option<Instant>,
+    pub shake_started_at: Option<f64>,
+    pub current_clock: f64,
 
     pub reply_target: Option<ReplyTarget>,
     pub pending_attachments: Vec<PendingAttachment>,
     pub next_attachment_id: u64,
     pub sending: bool,
     pub show_jump_bottom: bool,
+    pub at_bottom: bool,
 
     // Layout state
     pub is_mobile: bool,
@@ -144,6 +147,11 @@ pub struct AppState {
     // Toast banner
     pub toast_message: Option<String>,
     pub toast_id: u64,
+    pub toast_expires_at: Option<f64>,
+}
+
+fn noop_waker() -> Waker {
+    Arc::new(|| {})
 }
 
 impl AppState {
@@ -184,8 +192,16 @@ impl AppState {
             global_profiles: HashMap::new(),
             global_profile_order: VecDeque::new(),
             own_open_profiles: HashMap::new(),
-            avatar_images: RenderImageCache::new(MAX_RAM_AVATAR_ENTRIES, MAX_RAM_AVATAR_BYTES),
-            media_images: RenderImageCache::new(MAX_RAM_MEDIA_ENTRIES, MAX_RAM_MEDIA_BYTES),
+            avatar_images: RuneImageCache::new(
+                noop_waker(),
+                MAX_RAM_AVATAR_ENTRIES,
+                MAX_RAM_AVATAR_BYTES,
+            ),
+            media_images: RuneImageCache::new(
+                noop_waker(),
+                MAX_RAM_MEDIA_ENTRIES,
+                MAX_RAM_MEDIA_BYTES,
+            ),
             requested_profiles: HashSet::new(),
             requested_quote_logs: HashSet::new(),
             requested_media: HashSet::new(),
@@ -195,13 +211,16 @@ impl AppState {
             pending_lightbox_url: None,
             pending_highlight: None,
             highlight_msg_id: None,
+            highlight_expires_at: None,
             shake_msg_id: None,
             shake_started_at: None,
+            current_clock: 0.0,
             reply_target: None,
             pending_attachments: Vec::new(),
             next_attachment_id: 1,
             sending: false,
             show_jump_bottom: false,
+            at_bottom: true,
             is_mobile: !show_sidebar,
             breakpoint_narrow: false,
             mobile_page: MobilePage::Rooms,
@@ -209,7 +228,13 @@ impl AppState {
             sidebar_width,
             toast_message: None,
             toast_id: 0,
+            toast_expires_at: None,
         }
+    }
+
+    pub fn rebind_waker(&mut self, waker: Waker) {
+        self.avatar_images.rebind_waker(waker.clone());
+        self.media_images.rebind_waker(waker);
     }
 
     pub fn set_theme(&mut self, app_theme: AppTheme) {
@@ -232,13 +257,13 @@ impl AppState {
     }
 
     /// Releases previous room's GPU media textures, room member profiles, and
-    /// message caches when switching to a different room (exact parity with `main`).
-    pub fn on_room_switched(&mut self, new_room_id: &str, window: &mut Window) -> u64 {
+    /// message caches when switching to a different room.
+    pub fn on_room_switched(&mut self, new_room_id: &str) -> u64 {
         self.room_generation = self.room_generation.wrapping_add(1);
         let switching = self.active_room_id.as_deref() != Some(new_room_id);
         self.active_room_id = Some(new_room_id.to_string());
         if switching {
-            let cleared_media = self.media_images.clear_and_drop(window);
+            let cleared_media = self.media_images.clear();
             for url in cleared_media {
                 self.requested_media
                     .remove(&(url.clone(), MediaKind::InlinePhoto));
@@ -262,29 +287,24 @@ impl AppState {
             self.has_more = false;
             self.loading_older = false;
             self.show_jump_bottom = false;
+            self.at_bottom = true;
             self.reply_target = None;
             self.highlight_msg_id = None;
+            self.highlight_expires_at = None;
             self.shake_msg_id = None;
             self.shake_started_at = None;
-            self.clear_pending_attachments(window);
+            self.clear_pending_attachments();
         }
         self.room_generation
     }
 
-    pub fn clear_pending_attachments(&mut self, window: &mut Window) {
-        for att in self.pending_attachments.drain(..) {
-            if let Some(img) = att.thumb {
-                let _ = window.drop_image(img);
-            }
-        }
+    pub fn clear_pending_attachments(&mut self) {
+        self.pending_attachments.clear();
     }
 
-    pub fn remove_pending_attachment(&mut self, id: u64, window: &mut Window) {
+    pub fn remove_pending_attachment(&mut self, id: u64) {
         if let Some(pos) = self.pending_attachments.iter().position(|a| a.id == id) {
-            let att = self.pending_attachments.remove(pos);
-            if let Some(img) = att.thumb {
-                let _ = window.drop_image(img);
-            }
+            self.pending_attachments.remove(pos);
         }
     }
 
@@ -374,7 +394,7 @@ impl AppState {
     pub fn resolve_own_profile_for_room(
         &self,
         room_id: &str,
-    ) -> (String, Option<String>, Option<Arc<RenderImage>>) {
+    ) -> (String, Option<String>, Option<Image>) {
         if let Some(room) = self.rooms_by_id.get(room_id)
             && let Some(link_id) = room.link_id
             && let Some(own) = self.own_open_profiles.get(&link_id)
@@ -429,7 +449,7 @@ impl AppState {
         room_id: &str,
         user_id: i64,
         fallback_name: &str,
-    ) -> (String, Option<String>, Option<Arc<RenderImage>>) {
+    ) -> (String, Option<String>, Option<Image>) {
         let room_prof = self.room_profiles.get(&(room_id.to_string(), user_id));
         let global_prof = self.global_profiles.get(&user_id);
 
@@ -459,7 +479,7 @@ impl AppState {
     pub fn resolve_profile_for_message(
         &self,
         msg: &ChatMessage,
-    ) -> (String, Option<String>, Option<Arc<RenderImage>>) {
+    ) -> (String, Option<String>, Option<Image>) {
         if msg.is_mine {
             let (name, url, img) = self.resolve_own_profile_for_room(&msg.room_id);
             if name == "나"
@@ -639,13 +659,13 @@ impl AppState {
         self.rebuild_timeline_items();
     }
 
-    /// Prepends older messages; returns `(added_timeline_items, new_first_prev_msg_timeline_idx)`.
+    /// Prepends older messages; returns the log_id of the former first message for scroll anchoring.
     pub fn prepend_messages(
         &mut self,
         older: Vec<ChatMessage>,
         has_more: bool,
         next_cursor: Option<i64>,
-    ) -> usize {
+    ) -> Option<i64> {
         self.loading_older = false;
         self.has_more = has_more;
         if let Some(c) = next_cursor {
@@ -664,28 +684,13 @@ impl AppState {
         if !fresh.is_empty() {
             fresh.append(&mut self.messages);
             self.messages = fresh;
-            if self.messages.len() > MAX_SCROLLBACK_ROWS {
-                let excess = self.messages.len() - MAX_SCROLLBACK_ROWS;
-                // When loading older history, keep the oldest-loaded + anchor window,
-                // trimming from the newest end? No — in `main`, we cap at MAX_SCROLLBACK_ROWS
-                // from the oldest side only if appending, wait: let's match main's exact behavior!
-                // On prepend, keep up to MAX_SCROLLBACK_ROWS (trim from newest? No, trim oldest if needed
-                // or keep newest MAX_SCROLLBACK_ROWS). Wait: if user scrolls up and loads older,
-                // trimming the *oldest* would delete what we just loaded! Only trim when exceeding cap.
-                let _ = excess;
-            }
             if next_cursor.is_none() {
                 self.oldest_cursor = self.messages.first().map(|m| m.log_id);
             }
         }
 
         self.rebuild_timeline_items();
-
-        // Return the timeline index of what used to be the first message so the caller
-        // can preserve the exact scroll anchor!
         old_first_log_id
-            .and_then(|id| self.timeline_index_for_log_id(id))
-            .unwrap_or(0)
     }
 
     /// Appends a single live message if not already loaded. Returns true if inserted.
@@ -777,10 +782,23 @@ impl AppState {
         self.timeline_items = items;
     }
 
-    pub fn set_toast(&mut self, message: impl Into<String>) -> u64 {
+    pub fn set_toast(&mut self, message: impl Into<String>, now_secs: f64) -> u64 {
         self.toast_id = self.toast_id.wrapping_add(1);
         self.toast_message = Some(message.into());
+        self.toast_expires_at = Some(now_secs + 3.0);
         self.toast_id
+    }
+
+    pub fn current_shake_offset(&self) -> f32 {
+        let Some(started) = self.shake_started_at else {
+            return 0.0;
+        };
+        let elapsed = (self.current_clock - started).max(0.0);
+        if elapsed >= 0.45 {
+            return 0.0;
+        }
+        let t = (elapsed / 0.45) as f32;
+        ((t * std::f32::consts::TAU * 3.0).sin() * (1.0 - t) * 7.0).round()
     }
 }
 
