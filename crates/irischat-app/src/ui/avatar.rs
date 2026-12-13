@@ -1,53 +1,32 @@
 use crate::theme::{UiTheme, avatar_fallback_colors, avatar_initial};
-use gpui_kit::{
-    AnyElement, FontWeight, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
-    StyledImage, div, img, px,
-};
-use std::sync::Arc;
+use rune::{El, Image, SurfaceFit, el, text};
 
-/// Renders a crisp circular avatar: either the decoded `RenderImage` clipped to a
-/// circle, or a deterministic tinted initial circle matching `adw::Avatar`.
+/// Renders a crisp circular avatar: either the decoded `Image` clipped to a circle,
+/// or a deterministic pastel/dark initial badge.
 pub fn render_avatar(
-    size_px: f32,
+    diameter: f32,
     name: &str,
-    image: Option<&Arc<RenderImage>>,
+    image: Option<&Image>,
     theme: &UiTheme,
-) -> AnyElement {
-    let radius = px(size_px / 2.0);
-    if let Some(render_img) = image {
-        return div()
-            .w(px(size_px))
-            .h(px(size_px))
-            .rounded(radius)
-            .overflow_hidden()
-            .flex_shrink_0()
-            .bg(theme.surface_container_high)
+) -> El {
+    let radius = diameter * 0.5;
+    if let Some(img) = image {
+        el().size(diameter, diameter)
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(theme.surface_container_high)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill)
+    } else {
+        let (bg, fg) = avatar_fallback_colors(name, theme.is_dark);
+        let font_size = (diameter * 0.42).clamp(10.0, 20.0);
+        el().size(diameter, diameter)
+            .radius(radius)
+            .center()
+            .fill(bg)
             .child(
-                img(render_img.clone())
-                    .w(px(size_px))
-                    .h(px(size_px))
-                    .rounded(radius)
-                    .object_fit(ObjectFit::Cover),
+                text(avatar_initial(name))
+                    .font(theme.style(font_size, 700.0))
+                    .color(fg),
             )
-            .into_any_element();
     }
-
-    let (bg, fg) = avatar_fallback_colors(name, theme.is_dark);
-    let initial = avatar_initial(name);
-    let font_px = (size_px * 0.44).clamp(10.0, 22.0);
-
-    div()
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded(radius)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(bg)
-        .text_color(fg)
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(font_px))
-        .child(initial)
-        .into_any_element()
 }

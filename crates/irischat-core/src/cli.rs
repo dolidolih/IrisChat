@@ -24,8 +24,8 @@ const PAGE_FETCH_SIZE: usize = 100;
 #[command(
     name = "irischat",
     version,
-    about = "IrisChat — Native GPUI messenger & headless CLI for Iris",
-    long_about = "인자 없이 실행하면 GPUI 네이티브 GUI가 열리고, 서브커맨드를 주면 헤드리스 CLI 모드로 동작합니다."
+    about = "IrisChat — Native Rune messenger & headless CLI for Iris",
+    long_about = "인자 없이 실행하면 Rune 네이티브 GUI가 열리고, 서브커맨드를 주면 헤드리스 CLI 모드로 동작합니다."
 )]
 pub struct Cli {
     /// Iris 서버 URL 오버라이드 (기본값: config.toml)

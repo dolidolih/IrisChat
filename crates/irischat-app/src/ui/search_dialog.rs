@@ -1,17 +1,10 @@
-use crate::assets::{icon_svg, icons};
-use crate::theme::UiTheme;
-use gpui_kit::{
-    AnyElement, App, CursorStyle, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window,
-    component::{
-        input::{Input, InputState},
-        scroll::ScrollableElement,
-        spinner::Spinner,
-    },
-    div, prelude::FluentBuilder as _, px,
-};
+use crate::assets::{icon_el, icons};
+use crate::ui::app::IrisChatApp;
 use irischat_core::iris::SearchHit;
-use std::rc::Rc;
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{ScrollBar, Spinner, TextInput};
+
+pub const SEARCH_QUERY_INPUT_KEY: &str = "search-query-input";
 
 pub struct SearchDialogState {
     pub open: bool,
@@ -20,7 +13,6 @@ pub struct SearchDialogState {
     pub searching: bool,
     pub status_text: String,
     pub hits: Vec<SearchHit>,
-    pub scroll_handle: ScrollHandle,
 }
 
 impl SearchDialogState {
@@ -32,95 +24,119 @@ impl SearchDialogState {
             searching: false,
             status_text: "Iris 전문 검색 (/search)".to_string(),
             hits: Vec::new(),
-            scroll_handle: ScrollHandle::new(),
         }
     }
 }
 
-#[derive(Clone)]
-pub struct SearchDialogCallbacks {
-    pub on_set_scope: Rc<dyn Fn(bool, &mut Window, &mut App)>,
-    pub on_jump_hit: Rc<dyn Fn(String, i64, &mut Window, &mut App)>,
-    pub on_close: Rc<dyn Fn(&mut Window, &mut App)>,
-}
+pub fn render_search_dialog(app: &IrisChatApp) -> El {
+    let dialog = &app.search_dialog;
+    let theme = &app.state.ui_theme;
 
-pub fn render_search_dialog(
-    dialog: &SearchDialogState,
-    search_input: &Entity<InputState>,
-    theme: &UiTheme,
-    callbacks: &SearchDialogCallbacks,
-) -> AnyElement {
-    let close_backdrop = callbacks.on_close.clone();
-    let close_btn = callbacks.on_close.clone();
     let has_active_room = dialog.active_room_id.is_some();
     let hover_bg = theme.surface_container_highest;
-    let tab_hover_bg = theme.surface_container_highest.opacity(0.7);
-    let tab_hover_fg = theme.on_surface;
+    let tab_hover_bg = theme.surface_container_highest.alpha(0.7);
+    let border_col = theme.outline_variant.alpha(0.35);
 
-    let on_scope_cur = callbacks.on_set_scope.clone();
-    let on_scope_all = callbacks.on_set_scope.clone();
+    let cur_selected = dialog.scope_current_room && has_active_room;
+    let mut cur_tab = el()
+        .key("search-scope-current")
+        .role("tab")
+        .label("현재 채팅방")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center()
+        .py(5.0)
+        .radius(9.0);
+    if cur_selected {
+        cur_tab = cur_tab.fill(theme.secondary_container);
+    } else if has_active_room {
+        cur_tab = cur_tab
+            .cursor(Cursor::Pointer)
+            .hover_fill(tab_hover_bg)
+            .on_press(|app: &mut IrisChatApp, tx: &mut Tx| app.set_search_scope(true, tx));
+    }
+    let cur_fg = if cur_selected {
+        theme.on_secondary_container
+    } else if has_active_room {
+        theme.on_surface_variant
+    } else {
+        theme.on_surface_variant.alpha(0.45)
+    };
+    cur_tab = cur_tab.child(
+        text("현재 채팅방")
+            .font(theme.style(theme.small_px, 600.0))
+            .color(cur_fg),
+    );
 
-    let scope_bar = div()
-        .flex()
-        .flex_row()
+    let all_selected = !dialog.scope_current_room;
+    let mut all_tab = el()
+        .key("search-scope-all")
+        .role("tab")
+        .label("전체 채팅방")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center()
+        .py(5.0)
+        .radius(9.0);
+    if all_selected {
+        all_tab = all_tab.fill(theme.secondary_container);
+    } else {
+        all_tab = all_tab
+            .cursor(Cursor::Pointer)
+            .hover_fill(tab_hover_bg)
+            .on_press(|app: &mut IrisChatApp, tx: &mut Tx| app.set_search_scope(false, tx));
+    }
+    let all_fg = if all_selected {
+        theme.on_secondary_container
+    } else {
+        theme.on_surface_variant
+    };
+    all_tab = all_tab.child(
+        text("전체 채팅방")
+            .font(theme.style(theme.small_px, 600.0))
+            .color(all_fg),
+    );
+
+    let scope_bar = row()
+        .w_full()
         .items_center()
-        .gap(px(3.))
-        .p(px(3.))
-        .rounded(px(12.))
-        .bg(theme.surface_container)
-        .border_1()
-        .border_color(theme.outline_variant.opacity(0.32))
-        .child(
-            div()
-                .id("search-scope-current")
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .py(px(5.))
-                .rounded(px(9.))
-                .text_size(px(theme.small_px))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(dialog.scope_current_room && has_active_room, |this| {
-                    this.bg(theme.secondary_container)
-                        .text_color(theme.on_secondary_container)
-                })
-                .when(!dialog.scope_current_room && has_active_room, |this| {
-                    this.text_color(theme.on_surface_variant)
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(tab_hover_bg).text_color(tab_hover_fg))
-                        .on_click(move |_, window, cx| on_scope_cur(true, window, cx))
-                })
-                .when(!has_active_room, |this| {
-                    this.text_color(theme.on_surface_variant.opacity(0.45))
-                })
-                .child("현재 채팅방"),
-        )
-        .child(
-            div()
-                .id("search-scope-all")
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .py(px(5.))
-                .rounded(px(9.))
-                .text_size(px(theme.small_px))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(!dialog.scope_current_room, |this| {
-                    this.bg(theme.secondary_container)
-                        .text_color(theme.on_secondary_container)
-                })
-                .when(dialog.scope_current_room, |this| {
-                    this.text_color(theme.on_surface_variant)
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(tab_hover_bg).text_color(tab_hover_fg))
-                        .on_click(move |_, window, cx| on_scope_all(false, window, cx))
-                })
-                .child("전체 채팅방"),
-        );
+        .gap(3.0)
+        .padding(3.0)
+        .radius(12.0)
+        .fill(theme.surface_container)
+        .border(1.0, theme.outline_variant.alpha(0.32))
+        .child(cur_tab)
+        .child(all_tab);
 
-    let mut hits_col = div().flex().flex_col().gap(px(4.)).w_full();
+    let search_input = TextInput::new(&app.search_query_edit)
+        .label("메시지 검색어")
+        .placeholder("검색어를 입력하고 Enter를 누르세요...")
+        .plain()
+        .width(None)
+        .on_edit(|app: &mut IrisChatApp| &mut app.search_query_edit)
+        .on_submit(|app: &mut IrisChatApp, tx| app.execute_search(tx))
+        .build(&theme.kit)
+        .key(SEARCH_QUERY_INPUT_KEY);
+
+    let mut status_row = row().w_full().items_center().gap(6.0).px(4.0);
+    if dialog.searching {
+        status_row = status_row.child(
+            Spinner::new()
+                .size(14.0)
+                .color(theme.primary)
+                .build(&theme.kit),
+        );
+    }
+    status_row = status_row.child(
+        text(dialog.status_text.clone())
+            .font(theme.small_style())
+            .color(theme.on_surface_variant),
+    );
+
+    let mut hits_col = col().w_full().gap(4.0).px(10.0).pb(12.0);
+    let row_hover = theme.surface_container_high;
     for hit in &dialog.hits {
         let title = match (&hit.room_name, &hit.sender_name) {
             (Some(r), Some(s)) => format!("{r} · {s}"),
@@ -134,188 +150,144 @@ pub fn render_search_dialog(
             .clone()
             .or_else(|| hit.room_id.map(|id| id.to_string()));
         let jump_id = hit.id;
-        let on_jump = callbacks.on_jump_hit.clone();
-        let row_hover = theme.surface_container_high;
 
-        hits_col = hits_col.child(
-            div()
-                .id(ElementId::Name(format!("search-hit-{}", hit.id).into()))
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(px(10.))
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.bg(row_hover))
-                .on_click(move |_, window, cx| {
-                    if let Some(rid) = jump_rid.clone() {
-                        on_jump(rid, jump_id, window, cx);
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(theme.base_px))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.on_surface)
-                                .child(title),
-                        )
-                        .when(!time_str.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(theme.tiny_px))
-                                    .text_color(theme.on_surface_variant)
-                                    .child(time_str),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.small_px))
-                        .text_color(theme.on_surface_variant)
-                        .child(hit.preview.clone()),
-                ),
-        );
+        let mut header_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(title)
+                    .font(theme.style(theme.base_px, 700.0))
+                    .color(theme.on_surface)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if !time_str.is_empty() {
+            header_row = header_row.child(
+                text(time_str)
+                    .font(theme.tiny_style())
+                    .color(theme.on_surface_variant),
+            );
+        }
+
+        let mut row_el = col()
+            .key(format!("search-hit-{}", hit.id))
+            .role("button")
+            .w_full()
+            .gap(3.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(10.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(row_hover)
+            .child(header_row)
+            .child(
+                text(hit.preview.clone())
+                    .font(theme.small_style())
+                    .color(theme.on_surface_variant)
+                    .wrap(),
+            );
+
+        if let Some(rid) = jump_rid {
+            row_el = row_el.on_press(move |app: &mut IrisChatApp, tx: &mut Tx| {
+                app.search_dialog.open = false;
+                app.jump_to_message_in_room(rid.clone(), jump_id, tx);
+            });
+        }
+
+        hits_col = hits_col.child(row_el);
     }
 
-    div()
-        .id("search-dialog-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(gpui_kit::black().opacity(0.55))
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(24.))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            close_backdrop(window, cx);
-        })
+    let card = col()
+        .key("search-dialog-card")
+        .role("dialog")
+        .label("메시지 검색")
+        .w(560.0)
+        .max_w(560.0)
+        .h(520.0)
+        .max_h(520.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(theme.surface_container_low)
+        .border(1.0, theme.outline_variant.alpha(0.45))
+        .on_press(|_: &mut IrisChatApp| {})
+        // Header
         .child(
-            div()
-                .id("search-dialog-card")
-                .w(px(560.))
-                .max_w_full()
-                .h(px(520.))
-                .max_h_full()
-                .flex()
-                .flex_col()
-                .rounded(px(16.))
-                .overflow_hidden()
-                .bg(theme.surface_container_low)
-                .border_1()
-                .border_color(theme.outline_variant.opacity(0.45))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                // Header
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(16.0)
+                .py(12.0)
+                .fill(theme.surface_container)
+                .border_sides([0.0, 0.0, 1.0, 0.0], border_col)
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(16.))
-                        .py(px(12.))
-                        .bg(theme.surface_container)
-                        .border_b_1()
-                        .border_color(theme.outline_variant.opacity(0.35))
-                        .child(
-                            div()
-                                .text_size(px(theme.title_px))
-                                .font_weight(FontWeight::EXTRA_BOLD)
-                                .text_color(theme.on_surface)
-                                .child("메시지 검색"),
-                        )
-                        .child(
-                            div()
-                                .id("search-dialog-close")
-                                .w(px(30.))
-                                .h(px(30.))
-                                .rounded(px(999.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, window, cx| close_btn(window, cx))
-                                .child(icon_svg(icons::CLOSE, px(16.), theme.on_surface_variant)),
-                        ),
+                    text("메시지 검색")
+                        .font(theme.style(theme.title_px, 800.0))
+                        .color(theme.on_surface),
                 )
-                // Controls
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .px(px(14.))
-                        .pt(px(12.))
-                        .pb(px(8.))
-                        .child(scope_bar)
-                        .child(
-                            div()
-                                .px(px(10.))
-                                .py(px(5.))
-                                .min_h(px(36.))
-                                .rounded(px(11.))
-                                .bg(theme.surface_container)
-                                .border_1()
-                                .border_color(theme.outline_variant.opacity(0.40))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(icon_svg(icons::SEARCH, px(15.), theme.on_surface_variant))
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(search_input)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .cleanable(true),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(4.))
-                                .when(dialog.searching, |this| this.child(Spinner::new()))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.small_px))
-                                        .text_color(theme.on_surface_variant)
-                                        .child(dialog.status_text.clone()),
-                                ),
-                        ),
-                )
-                // Results list
-                .child(
-                    div()
-                        .id("search-hits-scroller")
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&dialog.scroll_handle)
-                        .vertical_scrollbar(&dialog.scroll_handle)
-                        .px(px(10.))
-                        .pb(px(12.))
-                        .child(hits_col),
+                    el().key("search-dialog-close")
+                        .role("button")
+                        .label("닫기")
+                        .size(30.0, 30.0)
+                        .radius(999.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(hover_bg)
+                        .on_press(|app: &mut IrisChatApp| {
+                            app.search_dialog.open = false;
+                        })
+                        .child(icon_el(&icons::CLOSE, 16.0, theme.on_surface_variant)),
                 ),
         )
-        .into_any_element()
+        // Controls
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .px(14.0)
+                .pt(12.0)
+                .pb(8.0)
+                .child(scope_bar)
+                .child(
+                    row()
+                        .w_full()
+                        .min_h(36.0)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(11.0)
+                        .fill(theme.surface_container)
+                        .border(1.0, theme.outline_variant.alpha(0.40))
+                        .items_center()
+                        .gap(6.0)
+                        .child(icon_el(&icons::SEARCH, 15.0, theme.on_surface_variant))
+                        .child(el().grow(1.0).shrink().min_w(0.0).child(search_input)),
+                )
+                .child(status_row),
+        )
+        // Results list
+        .child(
+            col()
+                .key("search-hits-scroller")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(hits_col)
+                .scroll_bar(&theme.kit),
+        );
+
+    el().key("search-dialog-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.55))
+        .center()
+        .padding(24.0)
+        .on_press(|app: &mut IrisChatApp| {
+            app.search_dialog.open = false;
+        })
+        .child(card)
 }

@@ -1,118 +1,73 @@
 use crate::allocator::trim_allocator_memory;
-use crate::assets::{icon_svg, icons};
-use crate::images::{
-    decoded_to_render_image, normalize_clipboard_image, render_image_from_bytes,
-};
+use crate::assets::{icon_el, icons};
+use crate::images::{normalize_clipboard_image, rune_image_from_bytes};
 use crate::state::{
     AppState, MOBILE_BREAKPOINT_PX, MobilePage, PendingAttachment, QueuedMedia, ReplyTarget,
     STARTUP_AVATAR_PREFETCH_LIMIT,
 };
-use crate::ui::chat_view::{ChatViewCallbacks, render_chat_pane, render_timeline_item};
-use crate::ui::full_message_dialog::open_full_message_window;
-use crate::ui::lightbox::open_lightbox;
-use crate::ui::message_row::MessageRowCallbacks;
-use crate::ui::search_dialog::{
-    SearchDialogCallbacks, SearchDialogState, render_search_dialog,
-};
+use crate::ui::chat_view::{CHAT_TIMELINE_KEY, render_chat_pane};
+use crate::ui::full_message_dialog::{FullMessageState, open_full_message_window};
+use crate::ui::lightbox::{LightboxState, open_lightbox_window};
+use crate::ui::search_dialog::{SEARCH_QUERY_INPUT_KEY, SearchDialogState, render_search_dialog};
 use crate::ui::settings_dialog::{
-    SettingsDialogCallbacks, SettingsDialogState, render_settings_dialog,
+    SETTINGS_URL_INPUT_KEY, SettingsDialogState, render_settings_dialog,
 };
-use crate::ui::sidebar::{SidebarCallbacks, render_sidebar};
-use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, FollowMode, Font, InteractiveElement, IntoElement, KeyBinding,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
-    component::input::{InputEvent, InputState, TextareaState},
-    div, prelude::FluentBuilder as _, px,
-};
+use crate::ui::sidebar::render_sidebar;
 use irischat_core::backend::{BackendEvent, UiCommand};
 use irischat_core::config::{
     AppConfig, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, normalize_base_url,
 };
 use irischat_core::iris::{
-    ChatMessage, MessageContent, OPEN_CHAT_BIT, RoomFilter, RoomKind, RoomSummary, UserProfile,
-    WsState, first_line_preview,
+    ChatMessage, MessageContent, OPEN_CHAT_BIT, PhotoItem, QuotedMessage, RoomFilter, RoomKind,
+    RoomSummary, ShareButton, ShareCard, UserProfile, WsState, first_line_preview,
 };
 use irischat_core::media::{MediaKind, cached_media_path_if_exists};
 use irischat_core::notifications::send_desktop_notification;
 use irischat_core::theme::AppTheme;
-use std::collections::HashSet;
-use std::path::Path;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
-gpui_kit::actions!(
-    irischat,
-    [
-        ToggleSidebarOrBack,
-        OpenGlobalSearch,
-        OpenRoomSearch,
-        OpenSettings,
-        DismissOverlay,
-        QuitApp,
-    ]
-);
-
-pub fn register_keybindings(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("f9", ToggleSidebarOrBack, None),
-        KeyBinding::new("cmd-\\", ToggleSidebarOrBack, None),
-        KeyBinding::new("cmd-k", OpenGlobalSearch, None),
-        KeyBinding::new("cmd-f", OpenRoomSearch, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-q", QuitApp, None),
-        KeyBinding::new("escape", DismissOverlay, None),
-    ]);
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
-        KeyBinding::new("f9", ToggleSidebarOrBack, None),
-        KeyBinding::new("ctrl-\\", ToggleSidebarOrBack, None),
-        KeyBinding::new("ctrl-k", OpenGlobalSearch, None),
-        KeyBinding::new("ctrl-f", OpenRoomSearch, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("escape", DismissOverlay, None),
-    ]);
-}
+use rune::{
+    ClipboardContent, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Key, KeyEvent, Phase,
+    TextEdit, Tx, Waker, WindowEvent, col, el, row, text,
+};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 enum ActivePopup {
     None,
     SidebarMenu,
     ChatMenu,
-    RoomContext {
-        room_id: String,
-        position: Point<Pixels>,
-    },
+    RoomContext { room_id: String, position: [f32; 2] },
 }
 
 pub struct IrisChatApp {
-    state: AppState,
+    pub state: AppState,
     cmd_tx: async_channel::Sender<UiCommand>,
-    focus_handle: FocusHandle,
+    event_rx: Option<async_channel::Receiver<BackendEvent>>,
+    pending_events: Arc<Mutex<VecDeque<BackendEvent>>>,
+    tokio_handle: tokio::runtime::Handle,
 
-    room_search_input: Entity<InputState>,
-    room_scroll_handle: ScrollHandle,
-    timeline_list: ListState,
-    composer_state: Entity<TextareaState>,
+    pub room_search_edit: TextEdit,
+    pub composer_edit: TextEdit,
+    pub search_query_edit: TextEdit,
+    pub settings_url_edit: TextEdit,
 
-    search_input: Entity<InputState>,
-    search_dialog: SearchDialogState,
-
-    settings_url_input: Entity<InputState>,
-    settings_dialog: SettingsDialogState,
+    pub search_dialog: SearchDialogState,
+    pub settings_dialog: SettingsDialogState,
+    pub lightbox: LightboxState,
+    pub full_message: FullMessageState,
 
     active_popup: ActivePopup,
+    window_active: bool,
+    scale_factor: f64,
+    last_physical_width: u32,
 
     resizing_sidebar: bool,
-    resize_start_x: Pixels,
     resize_start_width: f32,
-    sidebar_save_generation: u64,
-
-    _subscriptions: Vec<Subscription>,
+    sidebar_save_at: Option<f64>,
+    need_initial_settings_focus: bool,
+    last_system_dark: Option<bool>,
 }
 
 impl IrisChatApp {
@@ -120,266 +75,293 @@ impl IrisChatApp {
         initial_config: AppConfig,
         cmd_tx: async_channel::Sender<UiCommand>,
         event_rx: async_channel::Receiver<BackendEvent>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        tokio_handle: tokio::runtime::Handle,
     ) -> Self {
-        let prefer_dark = is_appearance_dark(window.appearance());
         let app_theme = if initial_config.system_theme_sync {
-            AppTheme::load_from_system(prefer_dark)
+            AppTheme::load_from_system(true)
         } else {
             AppTheme::default_for_mode(true)
         };
 
         let mut state = AppState::new(initial_config.clone(), app_theme);
-        state.ui_theme.sync_gpui_component_theme(cx);
-        let vp_w = f32::from(window.viewport_size().width);
-        state.breakpoint_narrow = vp_w > 0.0 && vp_w <= MOBILE_BREAKPOINT_PX;
-        state.is_mobile = state.breakpoint_narrow || !state.config.show_sidebar;
+        state.is_mobile = !state.config.show_sidebar;
 
-        let focus_handle = cx.focus_handle();
-
-        // Sidebar room filter input
-        let room_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("채팅방 이름 검색..."));
-
-        // Chat composer textarea (multiline, IME-safe, Enter = send, Shift+Enter = newline)
-        let composer_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 5)
-                .submit_on_enter(true)
-                .placeholder("메시지 입력...")
-        });
-
-        // Search dialog input
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("검색어를 입력하고 Enter를 누르세요...")
-        });
-
-        // Settings Iris URL input
-        let initial_url = initial_config.iris_url.clone();
-        let settings_url_input = cx.new(|cx| {
-            let mut input =
-                InputState::new(window, cx).placeholder("http://127.0.0.1:3000");
-            if !initial_url.is_empty() {
-                input.set_value(initial_url, window, cx);
-            }
-            input
-        });
-
-        // Virtualized chat timeline ListState
-        let timeline_list = ListState::new(0, ListAlignment::Bottom, px(400.));
-        timeline_list.set_follow_mode(FollowMode::Tail);
-        {
-            let weak = cx.weak_entity();
-            timeline_list.set_scroll_handler(move |_, window, cx| {
-                let weak = weak.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.on_timeline_scrolled(window, cx);
-                    });
-                });
-            });
+        let mut settings_url_edit = TextEdit::default();
+        if !initial_config.iris_url.is_empty() {
+            settings_url_edit.text = initial_config.iris_url.clone();
+            let end = settings_url_edit.text.len();
+            settings_url_edit.set_caret(end);
         }
 
-        let mut subscriptions = Vec::new();
-
-        // Subscribe to room search input changes
-        subscriptions.push(cx.subscribe_in(
-            &room_search_input,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.state.room_search_query = input.read(cx).value().to_string();
-                    cx.notify();
-                }
-            },
-        ));
-
-        // Subscribe to composer PressEnter (Enter sends; Shift+Enter inserts newline)
-        subscriptions.push(cx.subscribe_in(
-            &composer_state,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift, .. } = event
-                    && !*shift
-                {
-                    this.send_current_message(window, cx);
-                }
-            },
-        ));
-
-        // Subscribe to search dialog Enter
-        subscriptions.push(cx.subscribe_in(
-            &search_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.execute_search(window, cx);
-                }
-            },
-        ));
-
-        // Subscribe to settings URL Enter
-        subscriptions.push(cx.subscribe_in(
-            &settings_url_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.apply_settings_url(window, cx);
-                }
-            },
-        ));
-
-        // Observe window bounds for responsive desktop <-> mobile breakpoint
-        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
-            this.update_responsive_layout(window, cx);
-        }));
-
-        // Observe window activation: check WS health & auto-mark active room read
-        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                return;
-            }
-            this.send_cmd(UiCommand::CheckWsHealth);
-            if this.state.is_chat_pane_visible()
-                && let Some(rid) = this.state.active_room_id.clone()
-            {
-                let last_log_id = this
-                    .state
-                    .rooms_by_id
-                    .get_mut(&rid)
-                    .map(|r| {
-                        r.unread_count = 0;
-                        r.last_log_id
-                    })
-                    .unwrap_or(0);
-                if last_log_id > 0 {
-                    this.send_cmd(UiCommand::MarkRoomRead {
-                        room_id: rid,
-                        last_log_id,
-                    });
-                }
-                cx.notify();
-            }
-        }));
-
-        // Observe OS dark/light appearance changes
-        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            if !this.state.config.system_theme_sync || this.state.app_theme.from_external_palette {
-                return;
-            }
-            let dark = is_appearance_dark(window.appearance());
-            let next = AppTheme::load_from_system(dark);
-            this.state.set_theme(next);
-            this.state.ui_theme.sync_gpui_component_theme(cx);
-            cx.notify();
-        }));
-
-        // Spawn async BackendEvent pump on GPUI foreground executor
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = event_rx.recv().await {
-                let res = this.update_in(cx, |app, window, cx| {
-                    app.handle_backend_event(event, window, cx);
-                });
-                if res.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // First-run onboarding: automatically open Settings dialog focused on Iris URL
         let mut settings_dialog = SettingsDialogState::new();
+        let mut need_initial_settings_focus = false;
         if !initial_config.has_iris_url() {
             settings_dialog.open = true;
             settings_dialog.first_run = true;
             settings_dialog.test_status =
                 "최초 실행입니다. Iris 서버 URL을 입력한 뒤 적용(Enter)을 눌러 연결해 주세요."
                     .to_string();
-            let url_input_clone = settings_url_input.clone();
-            window.defer(cx, move |window, cx| {
-                url_input_clone.update(cx, |input, cx| input.focus(window, cx));
-            });
+            need_initial_settings_focus = true;
         }
 
         Self {
             state,
             cmd_tx,
-            focus_handle,
-            room_search_input,
-            room_scroll_handle: ScrollHandle::new(),
-            timeline_list,
-            composer_state,
-            search_input,
+            event_rx: Some(event_rx),
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            tokio_handle,
+            room_search_edit: TextEdit::default(),
+            composer_edit: TextEdit::default(),
+            search_query_edit: TextEdit::default(),
+            settings_url_edit,
             search_dialog: SearchDialogState::new(),
-            settings_url_input,
             settings_dialog,
+            lightbox: LightboxState::default(),
+            full_message: FullMessageState::default(),
             active_popup: ActivePopup::None,
+            window_active: true,
+            scale_factor: 1.0,
+            last_physical_width: 1140,
             resizing_sidebar: false,
-            resize_start_x: px(0.),
             resize_start_width: 310.0,
-            sidebar_save_generation: 0,
-            _subscriptions: subscriptions,
+            sidebar_save_at: None,
+            need_initial_settings_focus,
+            last_system_dark: None,
         }
+    }
+
+    pub fn setup(app: &mut Self, waker: Waker) {
+        app.state.rebind_waker(waker.clone());
+        if let Some(rx) = app.event_rx.take() {
+            let queue = Arc::clone(&app.pending_events);
+            app.tokio_handle.spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    if let Ok(mut q) = queue.lock() {
+                        q.push_back(ev);
+                    }
+                    waker();
+                }
+            });
+        }
+    }
+
+    pub fn poll(app: &mut Self, clock_secs: f64, tx: &mut Tx) -> bool {
+        app.state.current_clock = clock_secs;
+        let mut changed = false;
+
+        if app.need_initial_settings_focus {
+            app.need_initial_settings_focus = false;
+            tx.focus(SETTINGS_URL_INPUT_KEY, false);
+            changed = true;
+        }
+
+        // Drain all queued backend events from Tokio
+        let drained: Vec<BackendEvent> = {
+            if let Ok(mut q) = app.pending_events.lock() {
+                q.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !drained.is_empty() {
+            for event in drained {
+                app.handle_backend_event(event, tx);
+            }
+            changed = true;
+        }
+
+        // Toast expiration
+        if let Some(exp) = app.state.toast_expires_at
+            && clock_secs >= exp
+        {
+            app.state.toast_message = None;
+            app.state.toast_expires_at = None;
+            changed = true;
+        }
+
+        // Lightbox feedback expiration
+        if let Some(exp) = app.lightbox.feedback_until
+            && clock_secs >= exp
+        {
+            app.lightbox.save_feedback = None;
+            app.lightbox.feedback_until = None;
+            changed = true;
+        }
+
+        // Full-message copied feedback expiration
+        if let Some(exp) = app.full_message.copied_until
+            && clock_secs >= exp
+        {
+            app.full_message.copied_feedback = false;
+            app.full_message.copied_until = None;
+            changed = true;
+        }
+
+        // Debounced sidebar width save
+        if let Some(save_at) = app.sidebar_save_at
+            && clock_secs >= save_at
+        {
+            app.sidebar_save_at = None;
+            let _ = app.state.config.save();
+        }
+
+        // Shake & highlight animation timers
+        if let Some(started) = app.state.shake_started_at {
+            if clock_secs - started >= 0.42 {
+                app.state.shake_msg_id = None;
+                app.state.shake_started_at = None;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_millis(16));
+                changed = true;
+            }
+        }
+        if let Some(exp) = app.state.highlight_expires_at
+            && clock_secs >= exp
+        {
+            app.state.highlight_msg_id = None;
+            app.state.highlight_expires_at = None;
+            changed = true;
+        }
+
+        changed
+    }
+
+    pub fn on_window_event(app: &mut Self, event: &WindowEvent, _tx: &mut Tx) -> bool {
+        match event {
+            WindowEvent::Focused(focused) => {
+                app.window_active = *focused;
+                if *focused {
+                    app.send_cmd(UiCommand::CheckWsHealth);
+                    app.mark_active_room_read_if_visible();
+                }
+            }
+            WindowEvent::Resized { width, .. } => {
+                app.last_physical_width = *width;
+                app.sync_responsive_breakpoint();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor } if *scale_factor > 0.0 => {
+                app.scale_factor = *scale_factor;
+                app.sync_responsive_breakpoint();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn sync_responsive_breakpoint(&mut self) {
+        if self.last_physical_width == 0 {
+            return;
+        }
+        let logical_w = (self.last_physical_width as f64 / self.scale_factor.max(0.5)) as f32;
+        self.state.breakpoint_narrow = logical_w <= MOBILE_BREAKPOINT_PX;
+        self.state.is_mobile = self.state.breakpoint_narrow || !self.state.config.show_sidebar;
+    }
+
+    pub fn on_key_capture(app: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.is_command('v')
+            && !app.settings_dialog.open
+            && !app.search_dialog.open
+            && tx.focus_within("composer-card")
+        {
+            tx.read_clipboard(|app: &mut IrisChatApp, content, tx| {
+                let had_media = content.image().is_some()
+                    || content.files().iter().any(|p| is_supported_image_ext(p));
+                if had_media {
+                    app.handle_clipboard_paste(content, tx);
+                } else if !content.text().is_empty() {
+                    app.composer_edit.insert(content.text());
+                }
+            });
+            return true;
+        }
+        if ev.key == Key::Function(9) || ev.is_command('\\') {
+            app.toggle_sidebar_or_back();
+            return true;
+        }
+        if ev.is_command('k') {
+            app.open_search_dialog(false, tx);
+            return true;
+        }
+        if ev.is_command('f') {
+            app.open_search_dialog(true, tx);
+            return true;
+        }
+        if ev.is_command(',') {
+            app.open_settings_dialog(false, tx);
+            return true;
+        }
+        if ev.is_command('q') {
+            tx.quit();
+            return true;
+        }
+        if ev.key == Key::Escape {
+            if app.search_dialog.open {
+                app.search_dialog.open = false;
+                return true;
+            }
+            if app.settings_dialog.open {
+                app.settings_dialog.open = false;
+                return true;
+            }
+            if !matches!(app.active_popup, ActivePopup::None) {
+                app.active_popup = ActivePopup::None;
+                return true;
+            }
+            if app.state.reply_target.is_some() {
+                app.state.reply_target = None;
+                return true;
+            }
+        }
+        false
     }
 
     fn send_cmd(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send_blocking(cmd);
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let toast_id = self.state.set_toast(msg);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(3200))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.state.toast_id == toast_id {
-                    app.state.toast_message = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    pub fn show_toast(&mut self, msg: impl Into<String>, tx: &mut Tx) {
+        let now = self.state.current_clock;
+        self.state.set_toast(msg, now);
+        self.state.toast_expires_at = Some(now + 3.2);
+        tx.wake_after(Duration::from_millis(3250));
     }
 
-    fn update_responsive_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let vp_w = f32::from(window.viewport_size().width);
-        if vp_w <= 0.0 {
-            return;
-        }
-        let narrow = vp_w <= MOBILE_BREAKPOINT_PX;
-        let next_mobile = narrow || !self.state.config.show_sidebar;
-        let changed = self.state.breakpoint_narrow != narrow || self.state.is_mobile != next_mobile;
-        self.state.breakpoint_narrow = narrow;
-        self.state.is_mobile = next_mobile;
-        if changed {
-            cx.notify();
-        }
-    }
-
-    fn toggle_sidebar_or_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_sidebar_or_back(&mut self) {
         self.active_popup = ActivePopup::None;
         if self.state.is_mobile {
             if self.state.mobile_page == MobilePage::Chat {
                 self.state.mobile_page = MobilePage::Rooms;
-                cx.notify();
             }
         } else {
             self.state.sidebar_visible = !self.state.sidebar_visible;
-            let _ = window;
-            cx.notify();
         }
     }
 
-    fn open_room(
+    pub fn toggle_sidebar_menu(&mut self) {
+        self.active_popup = match self.active_popup {
+            ActivePopup::SidebarMenu => ActivePopup::None,
+            _ => ActivePopup::SidebarMenu,
+        };
+    }
+
+    pub fn toggle_chat_menu(&mut self) {
+        self.active_popup = match self.active_popup {
+            ActivePopup::ChatMenu => ActivePopup::None,
+            _ => ActivePopup::ChatMenu,
+        };
+    }
+
+    pub fn open_room_context_menu(&mut self, room_id: String, position: [f32; 2]) {
+        self.active_popup = ActivePopup::RoomContext { room_id, position };
+    }
+
+    pub fn open_room(
         &mut self,
         room_id: String,
         around_log_id: Option<i64>,
         navigate_mobile: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        tx: &mut Tx,
     ) {
         self.active_popup = ActivePopup::None;
         let switching = self.state.active_room_id.as_deref() != Some(room_id.as_str());
@@ -387,14 +369,11 @@ impl IrisChatApp {
             if self.state.is_mobile && navigate_mobile {
                 self.state.mobile_page = MobilePage::Chat;
                 self.mark_active_room_read_if_visible();
-                cx.notify();
             }
             return;
         }
 
-        let room_gen = self.state.on_room_switched(&room_id, window);
-        self.timeline_list.reset(0);
-        self.timeline_list.set_follow_mode(FollowMode::Tail);
+        let room_gen = self.state.on_room_switched(&room_id);
         trim_allocator_memory();
 
         if self.state.is_mobile && navigate_mobile {
@@ -405,6 +384,7 @@ impl IrisChatApp {
             self.state.pending_highlight = Some((room_id.clone(), target_id));
         } else {
             self.state.pending_highlight = None;
+            tx.scroll_to_bottom_instant(CHAT_TIMELINE_KEY);
         }
 
         let link_id = self
@@ -434,7 +414,6 @@ impl IrisChatApp {
                 .queue_media(u, MediaKind::Avatar, Some(room_gen), &mut fetch_media);
         }
 
-        // Persist last opened room & mark read only when chat pane is actually visible
         let can_mark_read = !self.state.is_mobile || navigate_mobile;
         if can_mark_read {
             if self.state.config.last_room_id.as_deref() != Some(room_id.as_str()) {
@@ -489,8 +468,9 @@ impl IrisChatApp {
                 limit,
             });
         }
-
-        cx.notify();
+        if !self.settings_dialog.open && !self.search_dialog.open && (!self.state.is_mobile || navigate_mobile) {
+            tx.focus("composer-input", false);
+        }
     }
 
     fn mark_active_room_read_if_visible(&mut self) {
@@ -517,7 +497,7 @@ impl IrisChatApp {
         }
     }
 
-    fn mark_all_rooms_read(&mut self, cx: &mut Context<Self>) {
+    fn mark_all_rooms_read(&mut self, tx: &mut Tx) {
         self.active_popup = ActivePopup::None;
         let mut cursors = Vec::new();
         for r in self.state.rooms_by_id.values_mut() {
@@ -531,10 +511,10 @@ impl IrisChatApp {
                 room_cursors: cursors,
             });
         }
-        self.show_toast("모든 채팅방을 읽음으로 표시했습니다", cx);
+        self.show_toast("모든 채팅방을 읽음으로 표시했습니다", tx);
     }
 
-    fn mark_single_room_read(&mut self, room_id: String, cx: &mut Context<Self>) {
+    fn mark_single_room_read(&mut self, room_id: String) {
         self.active_popup = ActivePopup::None;
         let last_log_id = self
             .state
@@ -551,10 +531,9 @@ impl IrisChatApp {
                 last_log_id,
             });
         }
-        cx.notify();
     }
 
-    fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+    pub fn request_load_older(&mut self) {
         if self.state.loading_older || !self.state.has_more {
             return;
         }
@@ -571,154 +550,65 @@ impl IrisChatApp {
             before: Some(before),
             limit: self.state.config.page_size,
         });
-        cx.notify();
     }
 
-    fn is_timeline_near_bottom(&self) -> bool {
-        if self.timeline_list.is_following_tail()
-            || self.timeline_list.is_scrolled_to_end().unwrap_or(false)
-        {
-            return true;
-        }
-        let max_y = f32::from(self.timeline_list.max_offset_for_scrollbar().y).max(0.0);
-        if max_y <= 1.0 {
-            return true;
-        }
-        let scroll_top = (-f32::from(self.timeline_list.scroll_px_offset_for_scrollbar().y)).max(0.0);
-        (max_y - scroll_top).max(0.0) < 110.0
-    }
-
-    fn on_timeline_scrolled(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let max_y = f32::from(self.timeline_list.max_offset_for_scrollbar().y).max(0.0);
-        let scroll_top = (-f32::from(self.timeline_list.scroll_px_offset_for_scrollbar().y)).max(0.0);
-        let dist_from_bottom = (max_y - scroll_top).max(0.0);
-
-        if dist_from_bottom < 110.0 && self.state.show_jump_bottom {
-            self.state.show_jump_bottom = false;
-            cx.notify();
-        }
-
-        if max_y > 20.0
-            && scroll_top < 160.0
-            && self.state.has_more
-            && !self.state.loading_older
-        {
-            self.load_older_messages(cx);
-        }
-    }
-
-    fn jump_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.state.show_jump_bottom = false;
-        self.timeline_list.set_follow_mode(FollowMode::Tail);
-        self.timeline_list.scroll_to_end();
-        cx.notify();
-    }
-
-    fn trigger_highlight_and_shake(&mut self, log_id: i64, cx: &mut Context<Self>) {
+    fn trigger_highlight_and_shake(&mut self, log_id: i64, tx: &mut Tx) {
         self.state.highlight_msg_id = Some(log_id);
         self.state.shake_msg_id = Some(log_id);
-        let started = Instant::now();
-        self.state.shake_started_at = Some(started);
-        cx.notify();
-
-        // 420ms horizontal shake animation ticks (~60fps) + 1400ms highlight decay
-        cx.spawn(async move |this, cx| {
-            while started.elapsed() < Duration::from_millis(420) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if this
-                    .update(cx, |app, cx| {
-                        if app.state.shake_msg_id == Some(log_id) {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |app, cx| {
-                if app.state.shake_msg_id == Some(log_id) {
-                    app.state.shake_msg_id = None;
-                    app.state.shake_started_at = None;
-                    cx.notify();
-                }
-            });
-
-            cx.background_executor()
-                .timer(Duration::from_millis(980))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.state.highlight_msg_id == Some(log_id) {
-                    app.state.highlight_msg_id = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.state.shake_started_at = Some(self.state.current_clock);
+        self.state.highlight_expires_at = Some(self.state.current_clock + 1.4);
+        tx.wake_after(Duration::from_millis(16));
     }
 
-    fn current_shake_offset_px(&self) -> f32 {
-        let Some(started) = self.state.shake_started_at else {
-            return 0.0;
-        };
-        let t = (started.elapsed().as_secs_f32() / 0.42).clamp(0.0, 1.0);
-        // Exact keyframes matching `main`: 0% 0, 18% -6, 36% +5, 54% -4, 72% +3, 88% -1, 100% 0
-        const KEYS: &[(f32, f32)] = &[
-            (0.00, 0.0),
-            (0.18, -6.0),
-            (0.36, 5.0),
-            (0.54, -4.0),
-            (0.72, 3.0),
-            (0.88, -1.0),
-            (1.00, 0.0),
-        ];
-        for pair in KEYS.windows(2) {
-            let (t0, v0) = pair[0];
-            let (t1, v1) = pair[1];
-            if t >= t0 && t <= t1 {
-                let frac = (t - t0) / (t1 - t0).max(0.0001);
-                return v0 + (v1 - v0) * frac;
-            }
+    pub fn jump_to_message(&mut self, target_log_id: i64, tx: &mut Tx) {
+        if let Some(rid) = self.state.active_room_id.clone() {
+            self.jump_to_message_in_room(rid, target_log_id, tx);
         }
-        0.0
     }
 
-    fn jump_to_message_in_room(
-        &mut self,
-        room_id: String,
-        target_log_id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn jump_to_message_in_room(&mut self, room_id: String, target_log_id: i64, tx: &mut Tx) {
         if self.state.active_room_id.as_deref() == Some(room_id.as_str())
-            && let Some(idx) = self.state.timeline_index_for_log_id(target_log_id)
+            && self.state.timeline_index_for_log_id(target_log_id).is_some()
         {
             if self.state.is_mobile {
                 self.state.mobile_page = MobilePage::Chat;
             }
-            self.timeline_list.pause_following_tail();
-            self.timeline_list.scroll_to(ListOffset {
-                item_ix: idx.saturating_sub(2),
-                offset_in_item: px(0.),
-            });
-            self.trigger_highlight_and_shake(target_log_id, cx);
+            tx.scroll_center_in(CHAT_TIMELINE_KEY, format!("msg-row-{target_log_id}"));
+            self.trigger_highlight_and_shake(target_log_id, tx);
             return;
         }
-
-        // Load surrounding context from Iris (exact parity with main's LoadMessagesAround(40))
-        self.open_room(room_id, Some(target_log_id), true, window, cx);
+        self.open_room(room_id, Some(target_log_id), true, tx);
     }
 
-    fn open_photo_lightbox(&mut self, url: String, cx: &mut Context<Self>) {
+    pub fn start_reply(&mut self, msg: ChatMessage, tx: &mut Tx) {
+        let (sender_name, _, _) = self.state.resolve_profile_for_message(&msg);
+        let preview_text = first_line_preview(&msg.preview_text(), 60);
+        self.state.reply_target = Some(ReplyTarget {
+            thread_id: msg.log_id.to_string(),
+            sender_name,
+            preview_text,
+        });
+        tx.focus("composer-input", false);
+    }
+
+    pub fn open_full_message(
+        &mut self,
+        sender_name: String,
+        created_at: i64,
+        full_text: String,
+        tx: &mut Tx,
+    ) {
+        open_full_message_window(self, sender_name, created_at, full_text, tx);
+    }
+
+    pub fn open_photo_lightbox(&mut self, url: String, tx: &mut Tx) {
         if let Some(path) = cached_media_path_if_exists(&url) {
             let title = self
                 .state
                 .active_room()
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "이미지 보기".to_string());
-            open_lightbox(path, None, title, self.state.ui_theme.clone(), cx);
+            open_lightbox_window(self, path, None, title, tx);
             return;
         }
         self.state.pending_lightbox_url = Some(url.clone());
@@ -728,22 +618,27 @@ impl IrisChatApp {
             kind: MediaKind::FullLightbox,
             generation: room_gen,
         });
-        self.show_toast("원본 이미지를 불러오는 중...", cx);
+        self.show_toast("원본 이미지를 불러오는 중...", tx);
     }
 
-    fn open_search_dialog(&mut self, scope_current_room: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_search_dialog(&mut self, scope_current_room: bool, tx: &mut Tx) {
         self.active_popup = ActivePopup::None;
         let active_rid = self.state.active_room_id.clone();
         self.search_dialog.active_room_id = active_rid.clone();
         self.search_dialog.scope_current_room = scope_current_room && active_rid.is_some();
         self.search_dialog.open = true;
-        self.search_input
-            .update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
+        tx.focus(SEARCH_QUERY_INPUT_KEY, false);
     }
 
-    fn execute_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().trim().to_string();
+    pub fn set_search_scope(&mut self, current_room: bool, tx: &mut Tx) {
+        self.search_dialog.scope_current_room = current_room;
+        if !self.search_query_edit.text.trim().is_empty() {
+            self.execute_search(tx);
+        }
+    }
+
+    pub fn execute_search(&mut self, _tx: &mut Tx) {
+        let query = self.search_query_edit.text.trim().to_string();
         if query.is_empty() {
             return;
         }
@@ -756,18 +651,14 @@ impl IrisChatApp {
         self.search_dialog.status_text = format!("'{query}' 검색 중...");
         self.search_dialog.hits.clear();
         self.send_cmd(UiCommand::SearchMessages { query, room_id });
-        cx.notify();
     }
 
-    fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_settings_dialog(&mut self, first_run: bool, tx: &mut Tx) {
         self.active_popup = ActivePopup::None;
         let current_url = self.state.config.iris_url.clone();
-        self.settings_url_input.update(cx, |input, cx| {
-            input.set_value(current_url, window, cx);
-            input.focus(window, cx);
-        });
+        self.settings_url_edit.replace_text(current_url);
         self.settings_dialog.open = true;
-        self.settings_dialog.first_run = !self.state.config.has_iris_url();
+        self.settings_dialog.first_run = first_run || !self.state.config.has_iris_url();
         if self.settings_dialog.first_run {
             self.settings_dialog.test_status =
                 "최초 실행입니다. Iris 서버 URL을 입력한 뒤 적용(Enter)을 눌러 연결해 주세요."
@@ -775,11 +666,11 @@ impl IrisChatApp {
         } else {
             self.settings_dialog.test_status.clear();
         }
-        cx.notify();
+        tx.focus(SETTINGS_URL_INPUT_KEY, false);
     }
 
-    fn apply_settings_url(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.settings_url_input.read(cx).value().to_string();
+    pub fn apply_settings_url(&mut self, tx: &mut Tx) {
+        let raw = self.settings_url_edit.text.clone();
         let normalized = normalize_base_url(&raw);
         let url_changed = self.state.config.iris_url != normalized;
         self.state.config.iris_url = normalized.clone();
@@ -788,7 +679,6 @@ impl IrisChatApp {
         if normalized.is_empty() {
             self.settings_dialog.test_status =
                 "먼저 Iris 서버 URL을 입력해 주세요 (예: http://127.0.0.1:3000)".to_string();
-            cx.notify();
             return;
         }
 
@@ -799,118 +689,150 @@ impl IrisChatApp {
                 iris_url: normalized.clone(),
             });
             self.settings_dialog.test_status = format!("{normalized} 연결 적용됨");
-            self.show_toast(format!("Iris 서버 연결 중: {normalized}"), cx);
+            self.show_toast(format!("Iris 서버 연결 중: {normalized}"), tx);
         } else {
             self.settings_dialog.test_status = "설정이 저장되었습니다.".to_string();
         }
-        cx.notify();
     }
 
-    fn test_settings_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.settings_url_input.read(cx).value().to_string();
-        let url = normalize_base_url(&raw);
+    pub fn test_settings_connection(&mut self) {
+        let url = normalize_base_url(&self.settings_url_edit.text);
         if url.is_empty() {
             self.settings_dialog.test_status =
                 "먼저 Iris 서버 URL을 입력해 주세요 (예: http://127.0.0.1:3000)".to_string();
-            cx.notify();
             return;
         }
         self.settings_dialog.test_status = format!("{url} 연결 확인 중...");
         self.send_cmd(UiCommand::TestConnection { iris_url: url });
-        cx.notify();
     }
 
-    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("이미지 첨부".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let mut loaded = Vec::new();
-                for path in paths {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image.png")
-                            .to_string();
-                        let thumb = render_image_from_bytes(&bytes, MediaKind::Thumbnail);
-                        loaded.push((name, bytes, thumb));
-                    }
-                }
-                if !loaded.is_empty() {
-                    let _ = this.update(cx, |app, cx| {
-                        for (name, bytes, thumb) in loaded {
-                            let id = app.state.next_attachment_id;
-                            app.state.next_attachment_id += 1;
-                            app.state.pending_attachments.push(PendingAttachment {
-                                id,
-                                name,
-                                bytes,
-                                thumb,
-                            });
-                        }
-                        cx.notify();
-                    });
-                }
+    pub fn toggle_system_theme_sync(&mut self) {
+        let next_val = !self.state.config.system_theme_sync;
+        self.state.config.system_theme_sync = next_val;
+        let _ = self.state.config.save();
+        let prefer_dark = self.last_system_dark.unwrap_or(true);
+        let next = if next_val {
+            AppTheme::load_from_system(prefer_dark)
+        } else {
+            AppTheme::default_for_mode(true)
+        };
+        self.state.set_theme(next);
+    }
+
+    pub fn toggle_notifications(&mut self) {
+        self.state.config.notifications_enabled = !self.state.config.notifications_enabled;
+        let _ = self.state.config.save();
+    }
+
+    pub fn toggle_plus_chat_in_regular(&mut self) {
+        self.state.config.show_plus_chat_in_regular = !self.state.config.show_plus_chat_in_regular;
+        let _ = self.state.config.save();
+    }
+
+    pub fn toggle_show_sidebar(&mut self) {
+        let next = !self.state.config.show_sidebar;
+        self.state.config.show_sidebar = next;
+        let _ = self.state.config.save();
+        self.state.sidebar_visible = next;
+        self.state.is_mobile = self.state.breakpoint_narrow || !next;
+    }
+
+    pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "이미지 첨부".to_string(),
+            ..Default::default()
+        }
+        .filter("이미지", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
+
+        tx.open_files(options, |app: &mut IrisChatApp, result, tx| {
+            if let Ok(Some(paths)) = result {
+                app.attach_files(&paths, tx);
             }
-        })
-        .detach();
+        });
     }
 
-    fn handle_composer_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    pub fn attach_files(&mut self, paths: &[PathBuf], tx: &mut Tx) {
+        let mut count = 0usize;
+        for path in paths {
+            if !is_supported_image_ext(path) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(path) {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                let thumb = rune_image_from_bytes(
+                    self.state.media_images.image_cache(),
+                    &bytes,
+                    MediaKind::Thumbnail,
+                );
+                let id = self.state.next_attachment_id;
+                self.state.next_attachment_id += 1;
+                self.state.pending_attachments.push(PendingAttachment {
+                    id,
+                    name,
+                    bytes,
+                    thumb,
+                });
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.show_toast(format!("이미지 {count}장 첨부됨"), tx);
+        }
+    }
+
+    pub fn handle_clipboard_paste(&mut self, content: &ClipboardContent, tx: &mut Tx) {
         let mut attached_any = false;
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::Image(img) => {
-                    if let Some((png_bytes, thumb)) = normalize_clipboard_image(&img.bytes) {
-                        let id = self.state.next_attachment_id;
-                        self.state.next_attachment_id += 1;
-                        self.state.pending_attachments.push(PendingAttachment {
-                            id,
-                            name: format!("clipboard_{id}.png"),
-                            bytes: png_bytes,
-                            thumb: Some(thumb),
-                        });
-                        attached_any = true;
-                    }
+        if let Some(img) = content.image()
+            && let Some((png_bytes, thumb)) =
+                normalize_clipboard_image(self.state.media_images.image_cache(), img.png())
+        {
+            let id = self.state.next_attachment_id;
+            self.state.next_attachment_id += 1;
+            self.state.pending_attachments.push(PendingAttachment {
+                id,
+                name: format!("clipboard_{id}.png"),
+                bytes: png_bytes,
+                thumb: Some(thumb),
+            });
+            attached_any = true;
+        }
+        if !content.files().is_empty() {
+            for path in content.files() {
+                if is_supported_image_ext(path)
+                    && let Ok(bytes) = std::fs::read(path)
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image.png")
+                        .to_string();
+                    let thumb = rune_image_from_bytes(
+                        self.state.media_images.image_cache(),
+                        &bytes,
+                        MediaKind::Thumbnail,
+                    );
+                    let id = self.state.next_attachment_id;
+                    self.state.next_attachment_id += 1;
+                    self.state.pending_attachments.push(PendingAttachment {
+                        id,
+                        name,
+                        bytes,
+                        thumb,
+                    });
+                    attached_any = true;
                 }
-                ClipboardEntry::ExternalPaths(paths) => {
-                    for path in &paths.0 {
-                        if is_supported_image_ext(path)
-                            && let Ok(bytes) = std::fs::read(path)
-                        {
-                            let name = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("image.png")
-                                .to_string();
-                            let thumb = render_image_from_bytes(&bytes, MediaKind::Thumbnail);
-                            let id = self.state.next_attachment_id;
-                            self.state.next_attachment_id += 1;
-                            self.state.pending_attachments.push(PendingAttachment {
-                                id,
-                                name,
-                                bytes,
-                                thumb,
-                            });
-                            attached_any = true;
-                        }
-                    }
-                }
-                ClipboardEntry::String(_) => {}
             }
         }
         if attached_any {
-            cx.notify();
+            self.show_toast("클립보드 이미지가 첨부되었습니다", tx);
         }
-        attached_any
     }
 
-    fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send_current_message(&mut self, tx: &mut Tx) {
         if self.state.sending {
             return;
         }
@@ -918,24 +840,22 @@ impl IrisChatApp {
             return;
         };
 
-        let raw_text = self.composer_state.read(cx).value().to_string();
-        let text = raw_text.trim().to_string();
+        let text = self.composer_edit.text.trim().to_string();
         let has_images = !self.state.pending_attachments.is_empty();
         if text.is_empty() && !has_images {
             return;
         }
 
         let thread_id = self.state.reply_target.take().map(|r| r.thread_id);
-        self.composer_state
-            .update(cx, |input, cx| input.clean(window, cx));
+        self.composer_edit.replace_text(String::new());
         self.state.sending = true;
+        // Keep focus and blinking caret inside the composer for uninterrupted follow-up typing
+        // (both after Enter submit and after clicking the Send button).
+        tx.focus("composer-input", false);
 
         if has_images {
             let mut images = Vec::with_capacity(self.state.pending_attachments.len());
             for att in self.state.pending_attachments.drain(..) {
-                if let Some(img) = att.thumb {
-                    let _ = window.drop_image(img);
-                }
                 images.push((att.name, att.bytes));
             }
             let caption = if text.is_empty() { None } else { Some(text) };
@@ -952,7 +872,6 @@ impl IrisChatApp {
                 thread_id,
             });
         }
-        cx.notify();
     }
 
     fn queue_visible_message_assets(&mut self, messages: &[ChatMessage]) {
@@ -962,7 +881,6 @@ impl IrisChatApp {
         let mut profiles_to_fetch: Vec<i64> = Vec::new();
 
         for msg in messages {
-            // Queue sender avatar / missing profile
             let (_, av_url, av_img) = self.state.resolve_profile_for_message(msg);
             if let Some(u) = av_url {
                 if av_img.is_none() {
@@ -981,7 +899,6 @@ impl IrisChatApp {
                 profiles_to_fetch.push(msg.user_id);
             }
 
-            // Queue quoted reply origin + thumb
             if let Some(quote) = &msg.quote
                 && let Some(src_id) = quote.src_log_id.as_deref().and_then(|s| s.parse::<i64>().ok())
             {
@@ -999,7 +916,6 @@ impl IrisChatApp {
                 }
             }
 
-            // Queue inline photos, thumbnails, share card media, emoticons
             match &msg.content {
                 MessageContent::Photo(item) => {
                     let url = item.thumb_url.as_deref().unwrap_or(&item.url).to_string();
@@ -1091,8 +1007,6 @@ impl IrisChatApp {
             .get(room_id)
             .and_then(|r| r.peer_user_id);
 
-        // Exact parity with `main`: ONLY fetch avatars for users who actually appear in
-        // visible messages + own bot_id + room peer_user_id (never all 500 open-chat members!)
         let visible_user_ids: HashSet<i64> = if is_active {
             self.state.messages.iter().map(|m| m.user_id).collect()
         } else {
@@ -1146,12 +1060,7 @@ impl IrisChatApp {
         }
     }
 
-    fn handle_backend_event(
-        &mut self,
-        event: BackendEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_backend_event(&mut self, event: BackendEvent, tx: &mut Tx) {
         match event {
             BackendEvent::CachedStartupLoaded(startup) => {
                 if startup.bot_id > 0 && self.state.bot_id == 0 {
@@ -1201,11 +1110,10 @@ impl IrisChatApp {
                             .filter(|id| self.state.rooms_by_id.contains_key(id))
                             .or_else(|| self.state.room_order.first().cloned());
                         if let Some(rid) = auto_room {
-                            self.open_room(rid, None, false, window, cx);
+                            self.open_room(rid, None, false, tx);
                         }
                     }
                 }
-                cx.notify();
             }
 
             BackendEvent::CachedRoomLoaded {
@@ -1222,20 +1130,16 @@ impl IrisChatApp {
                     .get(&room_id)
                     .is_some_and(|r| r.kind.is_open_chat());
 
-                // Exact parity with `main`: skip clobbering timeline if live messages already arrived
                 let cached_newest = page.items.last().map(|m| m.log_id).unwrap_or(0);
                 let live_newest = self.state.messages.last().map(|m| m.log_id).unwrap_or(0);
                 if self.state.messages.is_empty() || cached_newest > live_newest {
                     self.state
                         .replace_messages(page.items.clone(), page.has_more, page.next_cursor);
-                    self.timeline_list.reset(self.state.timeline_items.len());
-                    self.timeline_list.set_follow_mode(FollowMode::Tail);
-                    self.timeline_list.scroll_to_end();
+                    tx.scroll_to_bottom_instant(CHAT_TIMELINE_KEY);
                 }
 
                 self.apply_member_profiles_update(&room_id, is_open, profiles);
                 self.queue_visible_message_assets(&page.items);
-                cx.notify();
             }
 
             BackendEvent::StatusLoaded(res) => match res {
@@ -1251,40 +1155,36 @@ impl IrisChatApp {
                             user_id: self.state.bot_id,
                         });
                     }
-                    cx.notify();
                 }
                 Err(err) => {
-                    self.show_toast(format!("Iris 연결 오류: {err}"), cx);
+                    self.show_toast(format!("Iris 연결 오류: {err}"), tx);
                 }
             },
 
-            BackendEvent::ConnectionTested(res) => {
-                match res {
-                    Ok(status) => {
-                        let bot = status.bot_name.as_deref().unwrap_or("Iris");
-                        let bot_id = status
-                            .bot_id
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "?".to_string());
-                        let obs = if status.db_observing == Some(true) {
-                            "DB 감시 중"
-                        } else {
-                            "DB 감시 중지"
-                        };
-                        let sqlc = if status.sqlcipher.as_ref().is_some_and(|s| s.loaded) {
-                            "SQLCipher 활성"
-                        } else {
-                            "SQLCipher 미적재"
-                        };
-                        self.settings_dialog.test_status =
-                            format!("연결 성공: {bot} (ID: {bot_id}) · {obs} · {sqlc}");
-                    }
-                    Err(err) => {
-                        self.settings_dialog.test_status = format!("연결 실패: {err}");
-                    }
+            BackendEvent::ConnectionTested(res) => match res {
+                Ok(status) => {
+                    let bot = status.bot_name.as_deref().unwrap_or("Iris");
+                    let bot_id = status
+                        .bot_id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    let obs = if status.db_observing == Some(true) {
+                        "DB 감시 중"
+                    } else {
+                        "DB 감시 중지"
+                    };
+                    let sqlc = if status.sqlcipher.as_ref().is_some_and(|s| s.loaded) {
+                        "SQLCipher 활성"
+                    } else {
+                        "SQLCipher 미적재"
+                    };
+                    self.settings_dialog.test_status =
+                        format!("연결 성공: {bot} (ID: {bot_id}) · {obs} · {sqlc}");
                 }
-                cx.notify();
-            }
+                Err(err) => {
+                    self.settings_dialog.test_status = format!("연결 실패: {err}");
+                }
+            },
 
             BackendEvent::RoomsLoaded {
                 rooms,
@@ -1296,15 +1196,13 @@ impl IrisChatApp {
                 let mut media_to_fetch: Vec<QueuedMedia> = Vec::new();
                 let mut peers_to_fetch: Vec<i64> = Vec::new();
 
-                for (idx, rid) in self
+                for rid in self
                     .state
                     .room_order
                     .clone()
                     .iter()
                     .take(STARTUP_AVATAR_PREFETCH_LIMIT)
-                    .enumerate()
                 {
-                    let _ = idx;
                     if let Some(r) = self.state.rooms_by_id.get(rid).cloned() {
                         if let Some(u) = &r.avatar_url {
                             self.state.queue_media(
@@ -1370,11 +1268,9 @@ impl IrisChatApp {
                         .filter(|id| self.state.rooms_by_id.contains_key(id))
                         .or_else(|| self.state.room_order.first().cloned());
                     if let Some(rid) = auto_room {
-                        self.open_room(rid, None, false, window, cx);
+                        self.open_room(rid, None, false, tx);
                     }
                 } else {
-                    // If emoticon CDN was just discovered from room avatars, queue any
-                    // previously unresolved emoticons in the active room right away.
                     let room_gen = Some(self.state.room_generation);
                     let mut emo_to_fetch: Vec<QueuedMedia> = Vec::new();
                     let urls: Vec<String> = self
@@ -1404,11 +1300,10 @@ impl IrisChatApp {
                         });
                     }
                 }
-                cx.notify();
             }
 
             BackendEvent::RoomsError(err) => {
-                self.show_toast(format!("채팅방 로드 실패: {err}"), cx);
+                self.show_toast(format!("채팅방 로드 실패: {err}"), tx);
             }
 
             BackendEvent::MessagesLoaded {
@@ -1417,12 +1312,11 @@ impl IrisChatApp {
                 is_prepend,
                 highlight_log_id,
             } => {
-                // Handle search-jump target room switch
                 if let Some((hl_room, _)) = self.state.pending_highlight.clone()
                     && hl_room == room_id
                     && self.state.active_room_id.as_deref() != Some(room_id.as_str())
                 {
-                    let room_gen = self.state.on_room_switched(&room_id, window);
+                    let room_gen = self.state.on_room_switched(&room_id);
                     let link_id = self
                         .state
                         .rooms_by_id
@@ -1455,15 +1349,12 @@ impl IrisChatApp {
                 }
 
                 if is_prepend {
-                    let anchor_idx =
-                        self.state
-                            .prepend_messages(page.items, page.has_more, page.next_cursor);
-                    self.timeline_list.reset(self.state.timeline_items.len());
-                    self.timeline_list.pause_following_tail();
-                    self.timeline_list.scroll_to(ListOffset {
-                        item_ix: anchor_idx,
-                        offset_in_item: px(0.),
-                    });
+                    let prev_first_log_id = self.state.messages.first().map(|m| m.log_id);
+                    self.state
+                        .prepend_messages(page.items, page.has_more, page.next_cursor);
+                    if let Some(anchor_log_id) = prev_first_log_id {
+                        tx.scroll_center_in(CHAT_TIMELINE_KEY, format!("msg-row-{anchor_log_id}"));
+                    }
                 } else {
                     let same_as_current = target_hl.is_none()
                         && page.items.len() == self.state.messages.len()
@@ -1479,19 +1370,13 @@ impl IrisChatApp {
                     if !same_as_current {
                         self.state
                             .replace_messages(page.items, page.has_more, page.next_cursor);
-                        self.timeline_list.reset(self.state.timeline_items.len());
                         if let Some(hl_id) = target_hl
-                            && let Some(idx) = self.state.timeline_index_for_log_id(hl_id)
+                            && self.state.timeline_index_for_log_id(hl_id).is_some()
                         {
-                            self.timeline_list.pause_following_tail();
-                            self.timeline_list.scroll_to(ListOffset {
-                                item_ix: idx.saturating_sub(2),
-                                offset_in_item: px(0.),
-                            });
-                            self.trigger_highlight_and_shake(hl_id, cx);
+                            tx.scroll_center_in(CHAT_TIMELINE_KEY, format!("msg-row-{hl_id}"));
+                            self.trigger_highlight_and_shake(hl_id, tx);
                         } else {
-                            self.timeline_list.set_follow_mode(FollowMode::Tail);
-                            self.timeline_list.scroll_to_end();
+                            tx.scroll_to_bottom_instant(CHAT_TIMELINE_KEY);
                         }
                     } else {
                         self.state.has_more = page.has_more;
@@ -1503,7 +1388,6 @@ impl IrisChatApp {
                 }
 
                 self.queue_visible_message_assets(&items_clone);
-                cx.notify();
             }
 
             BackendEvent::MessagesError { room_id, error } => {
@@ -1511,7 +1395,7 @@ impl IrisChatApp {
                     self.state.loading_older = false;
                     self.state.rebuild_timeline_items();
                 }
-                self.show_toast(format!("메시지 로드 실패: {error}"), cx);
+                self.show_toast(format!("메시지 로드 실패: {error}"), tx);
             }
 
             BackendEvent::MembersLoaded {
@@ -1520,7 +1404,6 @@ impl IrisChatApp {
                 members,
             } => {
                 self.apply_member_profiles_update(&room_id, is_open_chat, members);
-                cx.notify();
             }
 
             BackendEvent::ProfilesChecked {
@@ -1559,7 +1442,6 @@ impl IrisChatApp {
                 }
 
                 self.apply_member_profiles_update(&room_id, is_open_chat, members);
-                cx.notify();
             }
 
             BackendEvent::MessageByIdLoaded(orig) => {
@@ -1584,7 +1466,6 @@ impl IrisChatApp {
                         });
                     }
                 }
-                cx.notify();
             }
 
             BackendEvent::ProfileLoaded(profile) => {
@@ -1624,7 +1505,6 @@ impl IrisChatApp {
                         generation,
                     });
                 }
-                cx.notify();
             }
 
             BackendEvent::MediaReady {
@@ -1636,7 +1516,6 @@ impl IrisChatApp {
             } => {
                 self.state.requested_media.remove(&(url.clone(), kind));
 
-                // Drop stale room-scoped media from a room we already switched away from
                 if let Some(gen_val) = generation
                     && gen_val != self.state.room_generation
                     && kind != MediaKind::Avatar
@@ -1652,40 +1531,35 @@ impl IrisChatApp {
                             .active_room()
                             .map(|r| r.name.clone())
                             .unwrap_or_else(|| "이미지 보기".to_string());
-                        let fallback = {
-                            let w = image.width.max(1) as u32;
-                            let h = image.height.max(1) as u32;
-                            decoded_to_render_image(image).map(|img| (img, w, h))
-                        };
-                        open_lightbox(path, fallback, title, self.state.ui_theme.clone(), cx);
+                        let w = image.width.max(1) as u32;
+                        let h = image.height.max(1) as u32;
+                        let fallback = crate::images::decoded_to_rune_image(
+                            self.state.media_images.image_cache(),
+                            image,
+                        )
+                        .map(|img| (img, w, h));
+                        open_lightbox_window(self, path, fallback, title, tx);
                     }
                     return;
                 }
 
-                let byte_len = image.byte_len();
-                let Some(render_img) = decoded_to_render_image(image) else {
-                    return;
-                };
-
                 match kind {
                     MediaKind::Avatar => {
-                        let evicted = self.state.avatar_images.insert_and_drop(
-                            url,
-                            render_img,
-                            byte_len,
-                            window,
-                        );
+                        let evicted = self
+                            .state
+                            .avatar_images
+                            .insert_media(url, image, &path, kind);
                         for ev_url in evicted {
-                            self.state.requested_media.remove(&(ev_url, MediaKind::Avatar));
+                            self.state
+                                .requested_media
+                                .remove(&(ev_url, MediaKind::Avatar));
                         }
                     }
-                    MediaKind::Thumbnail | MediaKind::Emoticon | MediaKind::InlinePhoto => {
-                        let evicted = self.state.media_images.insert_and_drop(
-                            url,
-                            render_img,
-                            byte_len,
-                            window,
-                        );
+                    MediaKind::Emoticon | MediaKind::Thumbnail | MediaKind::InlinePhoto => {
+                        let evicted = self
+                            .state
+                            .media_images
+                            .insert_media(url, image, &path, kind);
                         for ev_url in evicted {
                             self.state
                                 .requested_media
@@ -1700,7 +1574,6 @@ impl IrisChatApp {
                     }
                     MediaKind::FullLightbox => {}
                 }
-                cx.notify();
             }
 
             BackendEvent::MediaFailed { url, kind } => {
@@ -1709,7 +1582,7 @@ impl IrisChatApp {
                     && self.state.pending_lightbox_url.as_deref() == Some(url.as_str())
                 {
                     self.state.pending_lightbox_url = None;
-                    self.show_toast("이미지를 불러오지 못했습니다", cx);
+                    self.show_toast("이미지를 불러오지 못했습니다", tx);
                 }
             }
 
@@ -1726,15 +1599,13 @@ impl IrisChatApp {
                         self.search_dialog.hits.clear();
                     }
                 }
-                cx.notify();
             }
 
             BackendEvent::SendFinished { result } => {
                 self.state.sending = false;
                 if let Err(err) = result {
-                    self.show_toast(format!("전송 실패: {err}"), cx);
+                    self.show_toast(format!("전송 실패: {err}"), tx);
                 }
-                cx.notify();
             }
 
             BackendEvent::WsStateChanged(ws_state) => {
@@ -1759,14 +1630,13 @@ impl IrisChatApp {
                     }
                     WsState::Connecting => {}
                 }
-                cx.notify();
             }
 
             BackendEvent::NewWsMessage(msg) => {
                 let msg = *msg;
                 let is_active_room =
                     self.state.active_room_id.as_deref() == Some(msg.room_id.as_str());
-                let window_active = window.is_window_active();
+                let window_active = self.window_active;
                 let preview = msg.preview_text();
                 let viewing_active = is_active_room && self.state.is_chat_pane_visible();
                 let increment_unread = !msg.is_mine && (!viewing_active || !window_active);
@@ -1783,7 +1653,6 @@ impl IrisChatApp {
                     }
                     self.state.sort_rooms();
                 } else {
-                    // Optimistically discover new room & trigger throttled RefreshRooms
                     let is_open = (msg.msg_type & OPEN_CHAT_BIT) != 0;
                     let room_name = msg
                         .room_name
@@ -1833,11 +1702,7 @@ impl IrisChatApp {
                     increment_unread,
                 });
 
-                // Detect live nickname change & trigger 10s-throttled CheckRoomProfiles
-                if !msg.sender_name.is_empty()
-                    && msg.sender_name != "Iris"
-                    && msg.user_id > 0
-                {
+                if !msg.sender_name.is_empty() && msg.sender_name != "Iris" && msg.user_id > 0 {
                     let (cached_name, _, _) = self.state.resolve_profile_for_message(&msg);
                     if cached_name != msg.sender_name
                         && self.state.should_trigger_ws_profile_check(&msg.room_id)
@@ -1855,14 +1720,12 @@ impl IrisChatApp {
                 }
 
                 if is_active_room {
-                    let near_bottom = self.is_timeline_near_bottom();
+                    let near_bottom = self.state.at_bottom;
                     let inserted = self.state.append_message(msg.clone(), near_bottom);
                     if inserted {
-                        self.timeline_list.reset(self.state.timeline_items.len());
                         if near_bottom || msg.is_mine {
                             self.state.show_jump_bottom = false;
-                            self.timeline_list.set_follow_mode(FollowMode::Tail);
-                            self.timeline_list.scroll_to_end();
+                            tx.scroll_to_bottom(CHAT_TIMELINE_KEY);
                         } else {
                             self.state.show_jump_bottom = true;
                         }
@@ -1870,11 +1733,7 @@ impl IrisChatApp {
                     }
                 }
 
-                // Desktop notification when window unfocused & not our own message
-                if !window_active
-                    && !msg.is_mine
-                    && self.state.config.notifications_enabled
-                {
+                if !window_active && !msg.is_mine && self.state.config.notifications_enabled {
                     let room_title = self
                         .state
                         .rooms_by_id
@@ -1906,942 +1765,576 @@ impl IrisChatApp {
                         icon_path.as_deref(),
                     );
                 }
-
-                cx.notify();
             }
 
             BackendEvent::ThemeUpdated(theme) => {
                 if self.state.config.system_theme_sync {
                     self.state.set_theme(*theme);
-                    self.state.ui_theme.sync_gpui_component_theme(cx);
-                    cx.notify();
                 }
             }
         }
     }
 
-    fn render_popup_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_popup_overlay(&self) -> Option<El> {
         let theme = &self.state.ui_theme;
-        let hover_bg = theme.surface_container_highest.opacity(0.85);
-        let border_col = theme.outline_variant.opacity(0.45);
-        let sep_col = theme.outline_variant.opacity(0.40);
+        let hover_bg = theme.surface_container_highest.alpha(0.85);
+        let border_col = theme.outline_variant.alpha(0.45);
+        let sep_col = theme.outline_variant.alpha(0.40);
         let mod_label = if cfg!(target_os = "macos") {
             "⌘"
         } else {
             "Ctrl+"
         };
 
-        let make_menu_item =
-            |id: &'static str,
-             icon: &'static str,
-             label: &'static str,
-             shortcut: Option<String>,
-             on_click: Rc<dyn Fn(&mut Window, &mut App)>| {
-                div()
-                    .id(id)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(9.))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, window, cx| on_click(window, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon_svg(icon, px(15.), theme.on_surface))
-                            .child(
-                                div()
-                                    .text_size(px(theme.small_px))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(theme.on_surface)
-                                    .child(label),
-                            ),
-                    )
-                    .when_some(shortcut, |this, sc| {
-                        this.child(
-                            div()
-                                .text_size(px(theme.tiny_px))
-                                .text_color(theme.on_surface_variant)
-                                .child(sc),
-                        )
-                    })
-            };
+        let make_item = |key: &'static str,
+                         icon: &'static Icon,
+                         label: &'static str,
+                         shortcut: Option<String>,
+                         on_press: fn(&mut IrisChatApp, &mut Tx)| {
+            let mut r = row()
+                .key(key)
+                .role("menuitem")
+                .label(label)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(14.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(hover_bg)
+                .on_press(on_press)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon_el(icon, 15.0, theme.on_surface))
+                        .child(
+                            text(label)
+                                .font(theme.style(theme.small_px, 500.0))
+                                .color(theme.on_surface),
+                        ),
+                );
+            if let Some(sc) = shortcut {
+                r = r.child(
+                    text(sc)
+                        .font(theme.tiny_style())
+                        .color(theme.on_surface_variant),
+                );
+            }
+            r
+        };
 
         match &self.active_popup {
             ActivePopup::None => None,
             ActivePopup::SidebarMenu => {
-                let entity = cx.entity();
-                let left_pos = if self.state.is_mobile {
-                    None
-                } else {
-                    Some((self.state.sidebar_width - 210.0).max(12.0))
-                };
-
-                let menu = div()
-                    .id("sidebar-popover-menu")
-                    .w(px(206.))
-                    .p(px(6.))
-                    .rounded(px(14.))
-                    .bg(theme.surface_container_high)
-                    .border_1()
-                    .border_color(border_col)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(make_menu_item(
+                let menu = col()
+                    .key("sidebar-popover-menu")
+                    .role("menu")
+                    .w(206.0)
+                    .padding(6.0)
+                    .radius(14.0)
+                    .fill(theme.surface_container_high)
+                    .border(1.0, border_col)
+                    .gap(2.0)
+                    .on_press(|_: &mut IrisChatApp| {})
+                    .child(make_item(
                         "sb-menu-refresh",
-                        icons::REFRESH,
+                        &icons::REFRESH,
                         "채팅방 새로고침",
                         None,
-                        Rc::new({
-                            let e = entity.clone();
-                            move |_, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.active_popup = ActivePopup::None;
-                                    this.send_cmd(UiCommand::RefreshRooms);
-                                    cx.notify();
-                                });
-                            }
-                        }),
+                        |app, _| {
+                            app.active_popup = ActivePopup::None;
+                            app.send_cmd(UiCommand::RefreshRooms);
+                        },
                     ))
-                    .child(make_menu_item(
+                    .child(make_item(
                         "sb-menu-mark-all",
-                        icons::CHECK_CHECK,
+                        &icons::CHECK_CHECK,
                         "모두 읽음 표시",
                         None,
-                        Rc::new({
-                            let e = entity.clone();
-                            move |_, cx| {
-                                e.update(cx, |this, cx| this.mark_all_rooms_read(cx));
-                            }
-                        }),
+                        |app, tx| app.mark_all_rooms_read(tx),
                     ))
-                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(sep_col))
-                    .child(make_menu_item(
+                    .child(el().w_full().h(1.0).mx(6.0).my(4.0).fill(sep_col))
+                    .child(make_item(
                         "sb-menu-settings",
-                        icons::SETTINGS,
+                        &icons::SETTINGS,
                         "설정",
                         Some(format!("{mod_label},")),
-                        Rc::new({
-                            let e = entity.clone();
-                            move |window, cx| {
-                                e.update(cx, |this, cx| this.open_settings_dialog(window, cx));
-                            }
-                        }),
+                        |app, tx| app.open_settings_dialog(false, tx),
                     ))
-                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(sep_col))
-                    .child(make_menu_item(
+                    .child(el().w_full().h(1.0).mx(6.0).my(4.0).fill(sep_col))
+                    .child(make_item(
                         "sb-menu-quit",
-                        icons::LOG_OUT,
+                        &icons::LOG_OUT,
                         "종료",
                         Some(format!("{mod_label}Q")),
-                        Rc::new(|_, cx| cx.quit()),
+                        |_, tx| tx.quit(),
                     ));
 
-                let positioned = if let Some(lx) = left_pos {
-                    div().absolute().top(px(50.)).left(px(lx)).child(menu)
+                let positioned = if self.state.is_mobile {
+                    el().pin(None, Some(50.0), Some(12.0), None).child(menu)
                 } else {
-                    div().absolute().top(px(50.)).right(px(12.)).child(menu)
+                    let lx = (self.state.sidebar_width - 210.0).max(12.0);
+                    el().pin(Some(lx), Some(50.0), None, None).child(menu)
                 };
 
                 Some(
-                    div()
-                        .id("popup-backdrop-sb")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.active_popup = ActivePopup::None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(positioned)
-                        .into_any_element(),
+                    el().key("popup-backdrop-sb")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .on_press(|app: &mut IrisChatApp| {
+                            app.active_popup = ActivePopup::None;
+                        })
+                        .child(positioned),
                 )
             }
             ActivePopup::ChatMenu => {
-                let entity = cx.entity();
-                let menu = div()
-                    .id("chat-popover-menu")
-                    .w(px(216.))
-                    .p(px(6.))
-                    .rounded(px(14.))
-                    .bg(theme.surface_container_high)
-                    .border_1()
-                    .border_color(border_col)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(make_menu_item(
+                let menu = col()
+                    .key("chat-popover-menu")
+                    .role("menu")
+                    .w(216.0)
+                    .padding(6.0)
+                    .radius(14.0)
+                    .fill(theme.surface_container_high)
+                    .border(1.0, border_col)
+                    .gap(2.0)
+                    .on_press(|_: &mut IrisChatApp| {})
+                    .child(make_item(
                         "chat-menu-refresh",
-                        icons::REFRESH,
+                        &icons::REFRESH,
                         "메시지 새로고침",
                         None,
-                        Rc::new({
-                            let e = entity.clone();
-                            move |_, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.active_popup = ActivePopup::None;
-                                    if let Some(rid) = this.state.active_room_id.clone() {
-                                        let link_id = this
-                                            .state
-                                            .rooms_by_id
-                                            .get(&rid)
-                                            .and_then(|r| r.link_id);
-                                        this.send_cmd(UiCommand::CheckRoomProfiles {
-                                            room_id: rid.clone(),
-                                            link_id,
-                                        });
-                                        this.send_cmd(UiCommand::LoadMessages {
-                                            room_id: rid,
-                                            before: None,
-                                            limit: this.state.config.page_size,
-                                        });
-                                    }
-                                    cx.notify();
+                        |app, _| {
+                            app.active_popup = ActivePopup::None;
+                            if let Some(rid) = app.state.active_room_id.clone() {
+                                let link_id = app
+                                    .state
+                                    .rooms_by_id
+                                    .get(&rid)
+                                    .and_then(|r| r.link_id);
+                                app.send_cmd(UiCommand::CheckRoomProfiles {
+                                    room_id: rid.clone(),
+                                    link_id,
+                                });
+                                app.send_cmd(UiCommand::LoadMessages {
+                                    room_id: rid,
+                                    before: None,
+                                    limit: app.state.config.page_size,
                                 });
                             }
-                        }),
+                        },
                     ))
-                    .child(make_menu_item(
+                    .child(make_item(
                         "chat-menu-search-room",
-                        icons::SEARCH,
+                        &icons::SEARCH,
                         "이 방에서 검색",
                         Some(format!("{mod_label}F")),
-                        Rc::new({
-                            let e = entity.clone();
-                            move |window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.open_search_dialog(true, window, cx)
-                                });
-                            }
-                        }),
+                        |app, tx| app.open_search_dialog(true, tx),
                     ))
-                    .child(make_menu_item(
+                    .child(make_item(
                         "chat-menu-search-all",
-                        icons::SEARCH,
+                        &icons::SEARCH,
                         "전체 메시지 검색",
                         Some(format!("{mod_label}K")),
-                        Rc::new({
-                            let e = entity.clone();
-                            move |window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.open_search_dialog(false, window, cx)
-                                });
-                            }
-                        }),
+                        |app, tx| app.open_search_dialog(false, tx),
                     ))
-                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(sep_col))
-                    .child(make_menu_item(
+                    .child(el().w_full().h(1.0).mx(6.0).my(4.0).fill(sep_col))
+                    .child(make_item(
                         "chat-menu-mark-all",
-                        icons::CHECK_CHECK,
+                        &icons::CHECK_CHECK,
                         "모두 읽음 표시",
                         None,
-                        Rc::new({
-                            let e = entity.clone();
-                            move |_, cx| {
-                                e.update(cx, |this, cx| this.mark_all_rooms_read(cx));
-                            }
-                        }),
+                        |app, tx| app.mark_all_rooms_read(tx),
                     ))
-                    .child(make_menu_item(
+                    .child(make_item(
                         "chat-menu-settings",
-                        icons::SETTINGS,
+                        &icons::SETTINGS,
                         "설정",
                         Some(format!("{mod_label},")),
-                        Rc::new({
-                            let e = entity.clone();
-                            move |window, cx| {
-                                e.update(cx, |this, cx| this.open_settings_dialog(window, cx));
-                            }
-                        }),
+                        |app, tx| app.open_settings_dialog(false, tx),
                     ))
-                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(sep_col))
-                    .child(make_menu_item(
+                    .child(el().w_full().h(1.0).mx(6.0).my(4.0).fill(sep_col))
+                    .child(make_item(
                         "chat-menu-quit",
-                        icons::LOG_OUT,
+                        &icons::LOG_OUT,
                         "종료",
                         Some(format!("{mod_label}Q")),
-                        Rc::new(|_, cx| cx.quit()),
+                        |_, tx| tx.quit(),
                     ));
 
                 Some(
-                    div()
-                        .id("popup-backdrop-chat")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.active_popup = ActivePopup::None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(div().absolute().top(px(50.)).right(px(12.)).child(menu))
-                        .into_any_element(),
+                    el().key("popup-backdrop-chat")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .on_press(|app: &mut IrisChatApp| {
+                            app.active_popup = ActivePopup::None;
+                        })
+                        .child(el().pin(None, Some(50.0), Some(12.0), None).child(menu)),
                 )
             }
             ActivePopup::RoomContext { room_id, position } => {
-                let entity = cx.entity();
                 let rid = room_id.clone();
-                let menu = div()
-                    .id("room-ctx-menu")
-                    .w(px(144.))
-                    .p(px(5.))
-                    .rounded(px(12.))
-                    .bg(theme.surface_container_high)
-                    .border_1()
-                    .border_color(border_col)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(make_menu_item(
-                        "room-ctx-mark-read",
-                        icons::CHECK,
-                        "읽음 표시",
-                        None,
-                        Rc::new(move |_, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.mark_single_room_read(rid.clone(), cx)
-                            });
-                        }),
-                    ));
+                let menu = col()
+                    .key("room-ctx-menu")
+                    .role("menu")
+                    .w(144.0)
+                    .padding(5.0)
+                    .radius(12.0)
+                    .fill(theme.surface_container_high)
+                    .border(1.0, border_col)
+                    .on_press(|_: &mut IrisChatApp| {})
+                    .child(
+                        row()
+                            .key("room-ctx-mark-read")
+                            .role("menuitem")
+                            .label("읽음 표시")
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .px(10.0)
+                            .py(7.0)
+                            .radius(9.0)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(hover_bg)
+                            .on_press(move |app: &mut IrisChatApp| {
+                                app.mark_single_room_read(rid.clone());
+                            })
+                            .child(icon_el(&icons::CHECK, 15.0, theme.on_surface))
+                            .child(
+                                text("읽음 표시")
+                                    .font(theme.style(theme.small_px, 500.0))
+                                    .color(theme.on_surface),
+                            ),
+                    );
 
                 Some(
-                    div()
-                        .id("popup-backdrop-ctx")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.active_popup = ActivePopup::None;
-                                cx.notify();
-                            }),
-                        )
+                    el().key("popup-backdrop-ctx")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .on_press(|app: &mut IrisChatApp| {
+                            app.active_popup = ActivePopup::None;
+                        })
                         .child(
-                            div()
-                                .absolute()
-                                .left(position.x)
-                                .top(position.y)
+                            el().pin(Some(position[0]), Some(position[1]), None, None)
                                 .child(menu),
-                        )
-                        .into_any_element(),
+                        ),
                 )
             }
         }
     }
-}
 
-impl Focusable for IrisChatApp {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
+    pub fn view(app: &Self, cx: &mut Cx<Self>) -> El {
+        let (vp_w, _) = cx.window_size();
+        let narrow = vp_w > 0.0 && vp_w <= MOBILE_BREAKPOINT_PX;
+        let is_mobile = narrow || !app.state.config.show_sidebar;
+        let theme = &app.state.ui_theme;
 
-impl Render for IrisChatApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.entity();
-
-        // Sidebar callbacks
-        let sidebar_cbs = SidebarCallbacks {
-            on_select_room: Rc::new({
-                let e = entity.clone();
-                move |rid, window, cx| {
-                    e.update(cx, |this, cx| this.open_room(rid, None, true, window, cx));
-                }
-            }),
-            on_filter_changed: Rc::new({
-                let e = entity.clone();
-                move |filter: RoomFilter, _, cx| {
-                    e.update(cx, |this, cx| {
-                        this.state.filter = filter;
-                        cx.notify();
-                    });
-                }
-            }),
-            on_open_global_search: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.open_search_dialog(false, window, cx));
-                }
-            }),
-            on_toggle_sidebar_menu: Rc::new({
-                let e = entity.clone();
-                move |_, cx| {
-                    e.update(cx, |this, cx| {
-                        this.active_popup = match this.active_popup {
-                            ActivePopup::SidebarMenu => ActivePopup::None,
-                            _ => ActivePopup::SidebarMenu,
-                        };
-                        cx.notify();
-                    });
-                }
-            }),
-            on_room_context_menu: Rc::new({
-                let e = entity.clone();
-                move |rid, pos, _, cx| {
-                    e.update(cx, |this, cx| {
-                        this.active_popup = ActivePopup::RoomContext {
-                            room_id: rid,
-                            position: pos,
-                        };
-                        cx.notify();
-                    });
-                }
-            }),
-        };
-
-        // Message row callbacks
-        let row_cbs = MessageRowCallbacks {
-            on_reply: Rc::new({
-                let e = entity.clone();
-                move |msg: ChatMessage, window, cx| {
-                    e.update(cx, |this, cx| {
-                        let (sender_name, _, _) = this.state.resolve_profile_for_message(&msg);
-                        let preview_text = first_line_preview(&msg.preview_text(), 60);
-                        this.state.reply_target = Some(ReplyTarget {
-                            thread_id: msg.log_id.to_string(),
-                            sender_name,
-                            preview_text,
-                        });
-                        this.composer_state
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                    });
-                }
-            }),
-            on_copy: Rc::new({
-                let e = entity.clone();
-                move |text: String, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    e.update(cx, |this, cx| {
-                        this.show_toast("메시지가 복사되었습니다", cx);
-                    });
-                }
-            }),
-            on_open_photo: Rc::new({
-                let e = entity.clone();
-                move |url: String, _, cx| {
-                    e.update(cx, |this, cx| this.open_photo_lightbox(url, cx));
-                }
-            }),
-            on_jump_to_quote: Rc::new({
-                let e = entity.clone();
-                move |src_id: i64, window, cx| {
-                    e.update(cx, |this, cx| {
-                        if let Some(rid) = this.state.active_room_id.clone() {
-                            this.jump_to_message_in_room(rid, src_id, window, cx);
-                        }
-                    });
-                }
-            }),
-            on_open_full_message: Rc::new({
-                let e = entity.clone();
-                move |sender_name: String, created_at: i64, full_text: String, _, cx| {
-                    let theme = e.read(cx).state.ui_theme.clone();
-                    open_full_message_window(sender_name, created_at, full_text, theme, cx);
-                }
-            }),
-        };
-
-        let on_load_older: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
-            let e = entity.clone();
-            move |_, cx| {
-                e.update(cx, |this, cx| this.load_older_messages(cx));
-            }
-        });
-
-        let chat_cbs = ChatViewCallbacks {
-            on_toggle_sidebar_or_back: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.toggle_sidebar_or_back(window, cx));
-                }
-            }),
-            on_open_room_search: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.open_search_dialog(true, window, cx));
-                }
-            }),
-            on_toggle_chat_menu: Rc::new({
-                let e = entity.clone();
-                move |_, cx| {
-                    e.update(cx, |this, cx| {
-                        this.active_popup = match this.active_popup {
-                            ActivePopup::ChatMenu => ActivePopup::None,
-                            _ => ActivePopup::ChatMenu,
-                        };
-                        cx.notify();
-                    });
-                }
-            }),
-            on_open_settings: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.open_settings_dialog(window, cx));
-                }
-            }),
-            on_jump_bottom: Rc::new({
-                let e = entity.clone();
-                move |_, cx| {
-                    e.update(cx, |this, cx| this.jump_to_bottom(cx));
-                }
-            }),
-            on_cancel_reply: Rc::new({
-                let e = entity.clone();
-                move |_, cx| {
-                    e.update(cx, |this, cx| {
-                        this.state.reply_target = None;
-                        cx.notify();
-                    });
-                }
-            }),
-            on_remove_attachment: Rc::new({
-                let e = entity.clone();
-                move |id: u64, window, cx| {
-                    e.update(cx, |this, cx| {
-                        this.state.remove_pending_attachment(id, window);
-                        cx.notify();
-                    });
-                }
-            }),
-            on_pick_attachments: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.pick_attachments(window, cx));
-                }
-            }),
-            on_paste_clipboard: Rc::new({
-                let e = entity.clone();
-                move |item: &ClipboardItem, _, cx| {
-                    e.update(cx, |this, cx| this.handle_composer_paste(item, cx))
-                }
-            }),
-            on_send: Rc::new({
-                let e = entity.clone();
-                move |window, cx| {
-                    e.update(cx, |this, cx| this.send_current_message(window, cx));
-                }
-            }),
-        };
-
-        let shake_px = self.current_shake_offset_px();
-        let row_entity = entity.clone();
-        let row_load_older = on_load_older.clone();
-        let row_cbs_for_list = row_cbs.clone();
-
-        let render_timeline_row = move |index: usize, _window: &mut Window, cx: &mut App| {
-            let app = row_entity.read(cx);
-            render_timeline_item(
-                &app.state,
-                index,
-                shake_px,
-                &row_load_older,
-                &row_cbs_for_list,
-            )
-        };
-
-        let main_content: AnyElement = if self.state.is_mobile {
-            match self.state.mobile_page {
-                MobilePage::Rooms => render_sidebar(
-                    &self.state,
-                    &self.room_search_input,
-                    &self.room_scroll_handle,
-                    &sidebar_cbs,
-                ),
-                MobilePage::Chat => render_chat_pane(
-                    &self.state,
-                    &self.timeline_list,
-                    &self.composer_state,
-                    render_timeline_row,
-                    &chat_cbs,
-                ),
+        let main_content = if is_mobile {
+            match app.state.mobile_page {
+                MobilePage::Rooms => render_sidebar(app),
+                MobilePage::Chat => render_chat_pane(app),
             }
         } else {
-            let sidebar_width = self.state.sidebar_width;
-            let div_col = self.state.ui_theme.outline_variant.opacity(0.42);
-            let div_hover = self.state.ui_theme.primary.opacity(0.65);
+            let sidebar_width = app.state.sidebar_width;
+            let div_col = theme.outline_variant.alpha(0.42);
+            let div_hover = theme.primary.alpha(0.65);
 
-            div()
-                .size_full()
-                .flex()
-                .flex_row()
-                .when(self.state.sidebar_visible, |this| {
-                    this.child(
-                        div()
-                            .w(px(sidebar_width))
+            let mut split = row().w_full().h_full().min_h(0.0);
+            if app.state.sidebar_visible {
+                split = split
+                    .child(
+                        el().w(sidebar_width)
                             .h_full()
-                            .flex_shrink_0()
-                            .child(render_sidebar(
-                                &self.state,
-                                &self.room_search_input,
-                                &self.room_scroll_handle,
-                                &sidebar_cbs,
-                            )),
+                            .min_h(0.0)
+                            .child(render_sidebar(app)),
                     )
                     .child(
-                        // Draggable 5px resize hit-target with crisp 1px center divider
-                        div()
-                            .id("sidebar-resize-divider")
-                            .w(px(5.))
+                        el().key("sidebar-resize-divider")
+                            .w(5.0)
                             .h_full()
-                            .flex_shrink_0()
-                            .flex()
                             .justify_center()
-                            .cursor(CursorStyle::ResizeLeftRight)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                                    this.resizing_sidebar = true;
-                                    this.resize_start_x = event.position.x;
-                                    this.resize_start_width = this.state.sidebar_width;
-                                    cx.notify();
-                                }),
-                            )
+                            .cursor(Cursor::ResizeColumn)
+                            .on_drag(|app: &mut IrisChatApp, drag: &mut Drag, tx| {
+                                match drag.phase {
+                                    Phase::Down => {
+                                        app.resizing_sidebar = true;
+                                        app.resize_start_width = app.state.sidebar_width;
+                                    }
+                                    Phase::Move => {
+                                        let next_w = (app.resize_start_width + drag.dx).clamp(
+                                            MIN_SIDEBAR_WIDTH as f32,
+                                            MAX_SIDEBAR_WIDTH as f32,
+                                        );
+                                        if (app.state.sidebar_width - next_w).abs() >= 0.5 {
+                                            app.state.sidebar_width = next_w;
+                                            app.state.config.sidebar_width = next_w.round() as i32;
+                                            app.sidebar_save_at =
+                                                Some(app.state.current_clock + 0.35);
+                                            tx.wake_after(Duration::from_millis(360));
+                                        }
+                                    }
+                                    Phase::Up => {
+                                        app.resizing_sidebar = false;
+                                        if drag.cancelled() {
+                                            app.state.sidebar_width = app.resize_start_width;
+                                            app.state.config.sidebar_width =
+                                                app.resize_start_width.round() as i32;
+                                        } else {
+                                            let _ = app.state.config.save();
+                                        }
+                                        app.sidebar_save_at = None;
+                                    }
+                                }
+                            })
                             .child(
-                                div()
-                                    .w(px(1.))
+                                el().w(1.0)
                                     .h_full()
-                                    .bg(if self.resizing_sidebar {
+                                    .fill(if app.resizing_sidebar {
                                         div_hover
                                     } else {
                                         div_col
                                     })
-                                    .hover(move |s| s.bg(div_hover)),
+                                    .hover_fill(div_hover),
                             ),
-                    )
-                })
-                .child(
-                    div().flex_1().min_w_0().h_full().child(render_chat_pane(
-                        &self.state,
-                        &self.timeline_list,
-                        &self.composer_state,
-                        render_timeline_row,
-                        &chat_cbs,
-                    )),
-                )
-                .into_any_element()
-        };
-
-        let popup_overlay = self.render_popup_overlay(cx);
-
-        let search_overlay = if self.search_dialog.open {
-            let search_cbs = SearchDialogCallbacks {
-                on_set_scope: Rc::new({
-                    let e = entity.clone();
-                    move |cur: bool, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.search_dialog.scope_current_room = cur;
-                            if !this.search_input.read(cx).value().trim().is_empty() {
-                                this.execute_search(window, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        });
-                    }
-                }),
-                on_jump_hit: Rc::new({
-                    let e = entity.clone();
-                    move |rid: String, log_id: i64, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.search_dialog.open = false;
-                            this.jump_to_message_in_room(rid, log_id, window, cx);
-                        });
-                    }
-                }),
-                on_close: Rc::new({
-                    let e = entity.clone();
-                    move |_, cx| {
-                        e.update(cx, |this, cx| {
-                            this.search_dialog.open = false;
-                            cx.notify();
-                        });
-                    }
-                }),
-            };
-            Some(render_search_dialog(
-                &self.search_dialog,
-                &self.search_input,
-                &self.state.ui_theme,
-                &search_cbs,
-            ))
-        } else {
-            None
-        };
-
-        let settings_overlay = if self.settings_dialog.open {
-            let settings_cbs = SettingsDialogCallbacks {
-                on_apply_url: Rc::new({
-                    let e = entity.clone();
-                    move |window, cx| {
-                        e.update(cx, |this, cx| this.apply_settings_url(window, cx));
-                    }
-                }),
-                on_test_connection: Rc::new({
-                    let e = entity.clone();
-                    move |window, cx| {
-                        e.update(cx, |this, cx| this.test_settings_connection(window, cx));
-                    }
-                }),
-                on_toggle_system_theme: Rc::new({
-                    let e = entity.clone();
-                    move |val: bool, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.config.system_theme_sync = val;
-                            let _ = this.state.config.save();
-                            let next = if val {
-                                AppTheme::load_from_system(is_appearance_dark(window.appearance()))
-                            } else {
-                                AppTheme::default_for_mode(true)
-                            };
-                            this.state.set_theme(next);
-                            this.state.ui_theme.sync_gpui_component_theme(cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_toggle_notifications: Rc::new({
-                    let e = entity.clone();
-                    move |val: bool, _, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.config.notifications_enabled = val;
-                            let _ = this.state.config.save();
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_toggle_plus_chat: Rc::new({
-                    let e = entity.clone();
-                    move |val: bool, _, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.config.show_plus_chat_in_regular = val;
-                            let _ = this.state.config.save();
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_toggle_show_sidebar: Rc::new({
-                    let e = entity.clone();
-                    move |val: bool, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.state.config.show_sidebar = val;
-                            let _ = this.state.config.save();
-                            this.state.sidebar_visible = val;
-                            this.update_responsive_layout(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_close: Rc::new({
-                    let e = entity.clone();
-                    move |_, cx| {
-                        e.update(cx, |this, cx| {
-                            this.settings_dialog.open = false;
-                            cx.notify();
-                        });
-                    }
-                }),
-            };
-            Some(render_settings_dialog(
-                &self.settings_dialog,
-                &self.state.config,
-                &self.settings_url_input,
-                &self.state.ui_theme,
-                &settings_cbs,
-            ))
-        } else {
-            None
-        };
-
-        let toast_overlay = self.state.toast_message.as_ref().map(|msg| {
-            let theme = &self.state.ui_theme;
-            div()
-                .absolute()
-                .bottom(px(18.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded(px(999.))
-                        .bg(theme.surface_container_highest)
-                        .border_1()
-                        .border_color(theme.outline_variant.opacity(0.45))
-                        .text_size(px(theme.small_px))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.on_surface)
-                        .child(msg.clone()),
-                )
-        });
-
-        let root_font = Font {
-            family: self.state.ui_theme.font_family.clone().into(),
-            fallbacks: self.state.ui_theme.font_fallbacks.clone(),
-            ..Default::default()
-        };
-
-        let _ = window;
-        div()
-            .id("irischat-root")
-            .relative()
-            .size_full()
-            .bg(self.state.ui_theme.surface)
-            .text_color(self.state.ui_theme.on_surface)
-            .font(root_font)
-            .text_size(px(self.state.ui_theme.base_px))
-            .track_focus(&self.focus_handle)
-            // Capture-phase global shortcuts so Ctrl+F / Ctrl+K / Ctrl+, / F9 / Ctrl+\ / Esc
-            // ALWAYS work even while focus is inside Input or Textarea widgets!
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                let mods = event.keystroke.modifiers;
-                let secondary = if cfg!(target_os = "macos") {
-                    mods.platform
-                } else {
-                    mods.control
-                };
-                if key == "f9" || (secondary && key == "\\") {
-                    this.toggle_sidebar_or_back(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if secondary && key.eq_ignore_ascii_case("k") {
-                    this.open_search_dialog(false, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if secondary && key.eq_ignore_ascii_case("f") {
-                    this.open_search_dialog(true, window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if secondary && key == "," {
-                    this.open_settings_dialog(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if secondary && key.eq_ignore_ascii_case("q") {
-                    cx.stop_propagation();
-                    cx.quit();
-                    return;
-                }
-                if key == "escape" {
-                    let dismissed = if this.search_dialog.open {
-                        this.search_dialog.open = false;
-                        true
-                    } else if this.settings_dialog.open {
-                        this.settings_dialog.open = false;
-                        true
-                    } else if !matches!(this.active_popup, ActivePopup::None) {
-                        this.active_popup = ActivePopup::None;
-                        true
-                    } else if this.state.reply_target.is_some() {
-                        this.state.reply_target = None;
-                        true
-                    } else {
-                        false
-                    };
-                    if dismissed {
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebarOrBack, window, cx| {
-                this.toggle_sidebar_or_back(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
-                this.open_search_dialog(false, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenRoomSearch, window, cx| {
-                this.open_search_dialog(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_settings_dialog(window, cx);
-            }))
-            .on_action(cx.listener(|_, _: &QuitApp, _, cx| {
-                cx.quit();
-            }))
-            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                if this.search_dialog.open {
-                    this.search_dialog.open = false;
-                } else if this.settings_dialog.open {
-                    this.settings_dialog.open = false;
-                } else if !matches!(this.active_popup, ActivePopup::None) {
-                    this.active_popup = ActivePopup::None;
-                } else if this.state.reply_target.is_some() {
-                    this.state.reply_target = None;
-                }
-                cx.notify();
-            }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if !this.resizing_sidebar {
-                    return;
-                }
-                if !event.dragging() {
-                    this.resizing_sidebar = false;
-                    cx.notify();
-                    return;
-                }
-                let delta = f32::from(event.position.x - this.resize_start_x);
-                let next_w = (this.resize_start_width + delta)
-                    .clamp(MIN_SIDEBAR_WIDTH as f32, MAX_SIDEBAR_WIDTH as f32);
-                if (this.state.sidebar_width - next_w).abs() >= 0.5 {
-                    this.state.sidebar_width = next_w;
-                    this.state.config.sidebar_width = next_w.round() as i32;
-                    this.sidebar_save_generation = this.sidebar_save_generation.wrapping_add(1);
-                    let gen_id = this.sidebar_save_generation;
-                    cx.spawn(async move |weak, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(350))
-                            .await;
-                        let _ = weak.update(cx, |app, _| {
-                            if app.sidebar_save_generation == gen_id {
-                                let _ = app.state.config.save();
-                            }
-                        });
-                    })
-                    .detach();
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing_sidebar {
-                        this.resizing_sidebar = false;
-                        let _ = this.state.config.save();
-                        cx.notify();
-                    }
-                }),
+                    );
+            }
+            split.child(
+                el().grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .child(render_chat_pane(app)),
             )
-            .child(main_content)
-            .when_some(popup_overlay, |this, el| this.child(el))
-            .when_some(search_overlay, |this, el| this.child(el))
-            .when_some(settings_overlay, |this, el| this.child(el))
-            .when_some(toast_overlay, |this, el| this.child(el))
+        };
+
+        let mut root = el()
+            .key("irischat-root")
+            .w_full()
+            .h_full()
+            .fill(theme.surface)
+            .on_drop_files(|app: &mut IrisChatApp, paths, tx| {
+                app.attach_files(paths, tx);
+            })
+            .on_paste_content(|app: &mut IrisChatApp, content, tx| {
+                app.handle_clipboard_paste(content, tx);
+            })
+            .child(main_content);
+
+        if let Some(popup) = app.render_popup_overlay() {
+            root = root.child(popup);
+        }
+        if app.search_dialog.open {
+            root = root.child(render_search_dialog(app));
+        }
+        if app.settings_dialog.open {
+            root = root.child(render_settings_dialog(app));
+        }
+        if let Some(msg) = &app.state.toast_message {
+            root = root.child(
+                row()
+                    .pin(Some(0.0), None, Some(0.0), Some(18.0))
+                    .justify_center()
+                    .child(
+                        el().px(16.0)
+                            .py(8.0)
+                            .radius(999.0)
+                            .fill(theme.surface_container_highest)
+                            .border(1.0, theme.outline_variant.alpha(0.45))
+                            .child(
+                                text(msg.clone())
+                                    .font(theme.style(theme.small_px, 600.0))
+                                    .color(theme.on_surface),
+                            ),
+                    ),
+            );
+        }
+
+        root
     }
 }
 
-fn is_appearance_dark(appearance: WindowAppearance) -> bool {
-    matches!(
-        appearance,
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    )
+/// Deterministic offline demo scene for headless visual verification (`--scene demo --snap ...`).
+pub fn apply_demo_scene(app: &mut IrisChatApp) {
+    app.settings_dialog.open = false;
+    app.settings_dialog.first_run = false;
+    app.state.config.show_sidebar = true;
+    app.state.sidebar_visible = true;
+    app.state.breakpoint_narrow = false;
+    app.state.is_mobile = false;
+    app.state.ws_state = WsState::Connected;
+    app.state.bot_id = 1;
+    app.state.bot_name = "나".to_string();
+    app.state.config.iris_url = "http://127.0.0.1:3000".to_string();
+
+    let now = chrono::Local::now().timestamp();
+    let rooms = vec![
+        RoomSummary {
+            id: "1001".into(),
+            name: "개발팀 오픈채팅".into(),
+            kind: RoomKind::OpenMulti,
+            link_id: Some(77),
+            avatar_url: None,
+            unread_count: 3,
+            active_members_count: 14,
+            last_message: "Rune 마이그레이션 UI 엄청 깔끔하네요!".into(),
+            last_updated_at: now - 45,
+            last_log_id: 5004,
+            peer_user_id: None,
+        },
+        RoomSummary {
+            id: "1002".into(),
+            name: "김민수".into(),
+            kind: RoomKind::DirectChat,
+            link_id: None,
+            avatar_url: None,
+            unread_count: 0,
+            active_members_count: 2,
+            last_message: "점심 뭐 드실래요?".into(),
+            last_updated_at: now - 3600,
+            last_log_id: 4001,
+            peer_user_id: Some(200),
+        },
+        RoomSummary {
+            id: "1003".into(),
+            name: "주말 등산 모임".into(),
+            kind: RoomKind::MultiChat,
+            link_id: None,
+            avatar_url: None,
+            unread_count: 12,
+            active_members_count: 6,
+            last_message: "사진 3장".into(),
+            last_updated_at: now - 7200,
+            last_log_id: 3001,
+            peer_user_id: None,
+        },
+    ];
+    app.state.set_rooms(rooms);
+    app.state.active_room_id = Some("1001".into());
+    app.state.filter = RoomFilter::All;
+
+    let messages = vec![
+        ChatMessage {
+            row_id: 5001,
+            log_id: 5001,
+            room_id: "1001".into(),
+            room_name: Some("개발팀 오픈채팅".into()),
+            user_id: 201,
+            sender_name: "박지현".into(),
+            msg_type: 1,
+            created_at: now - 420,
+            is_mine: false,
+            is_deleted: false,
+            origin: "MSG".into(),
+            content: MessageContent::Text(
+                "안녕하세요! **IrisChat** Rune 포팅 진행 중이신가요?\n문서 링크도 같이 공유드립니다: https://github.com/anomalyco/rune"
+                    .into(),
+            ),
+            quote: None,
+        },
+        ChatMessage {
+            row_id: 5002,
+            log_id: 5002,
+            room_id: "1001".into(),
+            room_name: Some("개발팀 오픈채팅".into()),
+            user_id: 1,
+            sender_name: "나".into(),
+            msg_type: 1,
+            created_at: now - 300,
+            is_mine: true,
+            is_deleted: false,
+            origin: "MSG".into(),
+            content: MessageContent::Text(
+                "네! GPUI에서 Rune으로 완전히 교체했고, 한국어 IME랑 이모티콘/이미지 뷰어까지 모두 구현했습니다.".into(),
+            ),
+            quote: Some(QuotedMessage {
+                src_log_id: Some("5001".into()),
+                src_user_id: Some(201),
+                src_message: "안녕하세요! IrisChat Rune 포팅 진행 중이신가요?".into(),
+            }),
+        },
+        ChatMessage {
+            row_id: 5003,
+            log_id: 5003,
+            room_id: "1001".into(),
+            room_name: Some("개발팀 오픈채팅".into()),
+            user_id: 202,
+            sender_name: "이준호".into(),
+            msg_type: 71,
+            created_at: now - 120,
+            is_mine: false,
+            is_deleted: false,
+            origin: "MSG".into(),
+            content: MessageContent::ShareCard(Box::new(ShareCard {
+                is_sharp: false,
+                header_title: None,
+                header_url: None,
+                image_url: None,
+                image_width: None,
+                image_height: None,
+                item_header: None,
+                title: Some("anomalyco/rune · Native GPU UI Framework".into()),
+                description: Some(
+                    "Fast, lightweight Rust GUI toolkit with native Wayland/Windows/macOS IME and streaming animations."
+                        .into(),
+                ),
+                items: Vec::new(),
+                buttons_horizontal: true,
+                buttons: vec![ShareButton {
+                    label: "저장소 열기".into(),
+                    url: Some("https://github.com/anomalyco/rune".into()),
+                }],
+                source_name: Some("GitHub".into()),
+                source_icon_url: None,
+                fallback_text: "anomalyco/rune".into(),
+            })),
+            quote: None,
+        },
+        ChatMessage {
+            row_id: 5004,
+            log_id: 5004,
+            room_id: "1001".into(),
+            room_name: Some("개발팀 오픈채팅".into()),
+            user_id: 202,
+            sender_name: "이준호".into(),
+            msg_type: 1,
+            created_at: now - 45,
+            is_mine: false,
+            is_deleted: false,
+            origin: "MSG".into(),
+            content: MessageContent::Text("Rune 마이그레이션 UI 엄청 깔끔하네요! `cargo test`도 다 통과하나요?".into()),
+            quote: None,
+        },
+        ChatMessage {
+            row_id: 5005,
+            log_id: 5005,
+            room_id: "1001".into(),
+            room_name: Some("개발팀 오픈채팅".into()),
+            user_id: 201,
+            sender_name: "박지현".into(),
+            msg_type: 2,
+            created_at: now - 30,
+            is_mine: false,
+            is_deleted: false,
+            origin: "MSG".into(),
+            content: MessageContent::Photo(PhotoItem {
+                url: "https://example.invalid/demo.png".into(),
+                thumb_url: None,
+                width: Some(640),
+                height: Some(360),
+            }),
+            quote: None,
+        },
+    ];
+
+    app.state.replace_messages(messages, true, Some(5000));
+}
+
+pub fn apply_demo_settings_scene(app: &mut IrisChatApp) {
+    apply_demo_scene(app);
+    app.settings_url_edit.text = "http://127.0.0.1:3000".to_string();
+    app.settings_dialog.open = true;
+    app.settings_dialog.test_status =
+        "연결 성공: Iris (ID: 1) · DB 감시 중 · SQLCipher 활성".to_string();
 }
 
 fn is_supported_image_ext(path: &Path) -> bool {
@@ -2850,7 +2343,7 @@ fn is_supported_image_ext(path: &Path) -> bool {
         .map(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp"
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
             )
         })
         .unwrap_or(false)
@@ -2858,28 +2351,63 @@ fn is_supported_image_ext(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::Keystroke;
+    use super::*;
+    use rune::{Env, Mods, Runtime};
 
     #[test]
-    fn all_global_keystrokes_parse_cleanly() {
-        for spec in [
-            "f9",
-            "ctrl-\\",
-            "ctrl-k",
-            "ctrl-f",
-            "ctrl-,",
-            "ctrl-q",
-            "cmd-\\",
-            "cmd-k",
-            "cmd-f",
-            "cmd-,",
-            "cmd-q",
-            "escape",
-        ] {
-            assert!(
-                Keystroke::parse(spec).is_ok(),
-                "Failed to parse keystroke: {spec}"
-            );
-        }
+    fn composer_keeps_focus_and_accepts_typing_after_submit() {
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio");
+        let (cmd_tx, cmd_rx) = async_channel::unbounded::<UiCommand>();
+        let (_ev_tx, ev_rx) = async_channel::unbounded::<BackendEvent>();
+
+        let mut app = IrisChatApp::new(
+            AppConfig::default(),
+            cmd_tx,
+            ev_rx,
+            rt_tokio.handle().clone(),
+        );
+        apply_demo_scene(&mut app);
+
+        let mut rt = Runtime::new(app, IrisChatApp::view, (1140.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Focus composer and type first message
+        rt.update(|_, tx| tx.focus("composer-input", false));
+        rt.frame(0.016);
+        assert!(rt.state.composer_edit.focused, "composer should be focused");
+
+        rt.key(KeyEvent {
+            key: Key::Text("안녕".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.state.composer_edit.text, "안녕");
+
+        // Press Enter to submit
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.048);
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::SendText { text, .. }) if text == "안녕"),
+            "first message should be dispatched"
+        );
+        assert_eq!(rt.state.composer_edit.text, "");
+        assert!(
+            rt.state.composer_edit.focused,
+            "composer must stay focused with cursor visible after sending"
+        );
+
+        // Immediately type follow-up message without re-clicking
+        rt.key(KeyEvent {
+            key: Key::Text("계속 입력".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.064);
+        assert_eq!(rt.state.composer_edit.text, "계속 입력");
     }
 }

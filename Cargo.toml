@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/irischat-core",
     "crates/irischat-cli",
@@ -7,10 +7,17 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-description = "Modern cross-platform native GPUI messenger & CLI for Iris"
+description = "Modern cross-platform native Rune messenger & CLI for Iris"
 
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8" }

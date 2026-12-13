@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=IrisChat
 GenericName=IrisChat Messenger
-Comment=Modern cross-platform native GPUI messenger client for Iris
+Comment=Modern cross-platform native Rune messenger client for Iris
 Exec=irischat
 Icon=dev.dolidoli.irischat
 Terminal=false

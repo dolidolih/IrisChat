@@ -1,41 +1,18 @@
-use crate::assets::{icon_svg, icons};
-use crate::state::AppState;
+use crate::assets::{icon_el, icons};
+use crate::ui::app::IrisChatApp;
 use crate::ui::avatar::render_avatar;
-use gpui_kit::{
-    AnyElement, App, CursorStyle, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Point, Pixels, ScrollHandle, StatefulInteractiveElement, Styled,
-    Window,
-    component::{
-        input::{Input, InputState},
-        scroll::ScrollableElement,
-    },
-    div, prelude::FluentBuilder as _, px,
-};
 use irischat_core::formatting::format_relative_time;
 use irischat_core::iris::{RoomFilter, WsState};
-use std::rc::Rc;
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{ScrollBar, TextInput};
 
-#[derive(Clone)]
-pub struct SidebarCallbacks {
-    pub on_select_room: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    pub on_filter_changed: Rc<dyn Fn(RoomFilter, &mut Window, &mut App)>,
-    pub on_open_global_search: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_sidebar_menu: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_room_context_menu: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
-}
-
-pub fn render_sidebar(
-    state: &AppState,
-    room_search_input: &Entity<InputState>,
-    room_scroll_handle: &ScrollHandle,
-    callbacks: &SidebarCallbacks,
-) -> AnyElement {
+pub fn render_sidebar(app: &IrisChatApp) -> El {
+    let state = &app.state;
     let theme = &state.ui_theme;
     let (all_n, reg_n, open_n) = state.room_filter_counts();
     let filtered_ids = state.filtered_room_ids();
-    let hover_bg = theme.surface_container_highest.opacity(0.85);
+    let hover_bg = theme.surface_container_highest.alpha(0.85);
 
-    // Status pill colors & text matching main
     let (status_color, status_text) = match &state.ws_state {
         WsState::Connected => (theme.status_ok, "실시간".to_string()),
         WsState::Connecting => (theme.status_warn, "연결 중".to_string()),
@@ -52,90 +29,72 @@ pub fn render_sidebar(
     };
 
     // Header
-    let on_global_search = callbacks.on_open_global_search.clone();
-    let on_menu = callbacks.on_toggle_sidebar_menu.clone();
-    let header = div()
-        .flex()
-        .flex_row()
+    let header = row()
+        .key("sidebar-header")
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .py(6.0)
         .items_center()
         .justify_between()
-        .min_h(px(52.))
-        .px(px(12.))
-        .py(px(6.))
-        .bg(theme.surface_container_low)
+        .fill(theme.surface_container_low)
         .child(
-            div()
-                .flex()
-                .flex_row()
+            row()
                 .items_center()
-                .gap(px(8.))
-                .min_w_0()
+                .gap(8.0)
+                .shrink()
+                .min_w(0.0)
                 .child(
-                    div()
-                        .text_size(px(theme.title_px))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(theme.on_surface)
-                        .child("IrisChat"),
+                    text("IrisChat")
+                        .font(theme.style(theme.title_px, 800.0))
+                        .color(theme.on_surface),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
+                    row()
                         .items_center()
-                        .gap(px(5.))
-                        .px(px(9.))
-                        .py(px(3.))
-                        .rounded(px(999.))
-                        .bg(theme.surface_container_high.opacity(0.85))
-                        .border_1()
-                        .border_color(theme.outline_variant.opacity(0.35))
+                        .gap(5.0)
+                        .px(9.0)
+                        .py(3.0)
+                        .radius(999.0)
+                        .fill(theme.surface_container_high.alpha(0.85))
+                        .border(1.0, theme.outline_variant.alpha(0.35))
+                        .child(text("●").font(theme.style(10.0, 400.0)).color(status_color))
                         .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(status_color)
-                                .child("●"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.tiny_px))
-                                .text_color(theme.on_surface_variant)
-                                .child(status_text),
+                            text(status_text)
+                                .font(theme.tiny_style())
+                                .color(theme.on_surface_variant),
                         ),
                 ),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
+            row()
                 .items_center()
-                .gap(px(2.))
+                .gap(2.0)
                 .child(
-                    div()
-                        .id("sidebar-global-search-btn")
-                        .w(px(32.))
-                        .h(px(32.))
-                        .rounded(px(10.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, window, cx| on_global_search(window, cx))
-                        .child(icon_svg(icons::SEARCH, px(16.), theme.on_surface)),
+                    el().key("sidebar-global-search-btn")
+                        .role("button")
+                        .label("전체 메시지 검색")
+                        .size(32.0, 32.0)
+                        .radius(10.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(hover_bg)
+                        .on_press(|app: &mut IrisChatApp, tx: &mut Tx| {
+                            app.open_search_dialog(false, tx)
+                        })
+                        .child(icon_el(&icons::SEARCH, 16.0, theme.on_surface)),
                 )
                 .child(
-                    div()
-                        .id("sidebar-menu-btn")
-                        .w(px(32.))
-                        .h(px(32.))
-                        .rounded(px(10.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, window, cx| on_menu(window, cx))
-                        .child(icon_svg(icons::ELLIPSIS_VERTICAL, px(16.), theme.on_surface)),
+                    el().key("sidebar-menu-btn")
+                        .role("button")
+                        .label("사이드바 메뉴")
+                        .size(32.0, 32.0)
+                        .radius(10.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(hover_bg)
+                        .on_press(|app: &mut IrisChatApp| app.toggle_sidebar_menu())
+                        .child(icon_el(&icons::ELLIPSIS_VERTICAL, 16.0, theme.on_surface)),
                 ),
         );
 
@@ -145,85 +104,92 @@ pub fn render_sidebar(
         (RoomFilter::Regular, format!("일반 {reg_n}"), "filter-regular"),
         (RoomFilter::OpenChat, format!("오픈 {open_n}"), "filter-open"),
     ];
-    let mut filter_bar = div()
-        .flex()
-        .flex_row()
+    let mut filter_bar = row()
+        .key("sidebar-filter-bar")
         .items_center()
-        .gap(px(3.))
-        .mx(px(10.))
-        .mt(px(2.))
-        .mb(px(6.))
-        .p(px(3.))
-        .rounded(px(12.))
-        .bg(theme.surface_container)
-        .border_1()
-        .border_color(theme.outline_variant.opacity(0.32));
+        .gap(3.0)
+        .mx(10.0)
+        .mt(2.0)
+        .mb(6.0)
+        .padding(3.0)
+        .radius(12.0)
+        .fill(theme.surface_container)
+        .border(1.0, theme.outline_variant.alpha(0.32));
 
-    for (tab_filter, label, id) in tabs {
+    for (tab_filter, label, key_id) in tabs {
         let active = state.filter == tab_filter;
-        let on_filter = callbacks.on_filter_changed.clone();
-        let tab_hover_bg = theme.surface_container_highest.opacity(0.7);
-        let tab_hover_fg = theme.on_surface;
-
-        let tab_el = div()
-            .id(id)
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(6.))
-            .py(px(5.))
-            .min_h(px(26.))
-            .rounded(px(9.))
-            .text_size(px(theme.small_px))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor(CursorStyle::PointingHand)
-            .when(active, |this| {
-                this.bg(theme.secondary_container)
-                    .text_color(theme.on_secondary_container)
-            })
-            .when(!active, |this| {
-                this.text_color(theme.on_surface_variant)
-                    .hover(move |s| s.bg(tab_hover_bg).text_color(tab_hover_fg))
-            })
-            .on_click(move |_, window, cx| on_filter(tab_filter, window, cx))
-            .child(label);
+        let mut tab_el = el()
+            .key(key_id)
+            .role("tab")
+            .label(label.clone())
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center()
+            .px(6.0)
+            .py(5.0)
+            .min_h(26.0)
+            .radius(9.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |app: &mut IrisChatApp| {
+                app.state.filter = tab_filter;
+            });
+        if active {
+            tab_el = tab_el
+                .fill(theme.secondary_container)
+                .child(
+                    text(label)
+                        .font(theme.style(theme.small_px, 600.0))
+                        .color(theme.on_secondary_container),
+                );
+        } else {
+            tab_el = tab_el
+                .hover_fill(theme.surface_container_highest.alpha(0.7))
+                .child(
+                    text(label)
+                        .font(theme.style(theme.small_px, 600.0))
+                        .color(theme.on_surface_variant),
+                );
+        }
         filter_bar = filter_bar.child(tab_el);
     }
 
     // Room search box
-    let search_box = div()
-        .mx(px(10.))
-        .mb(px(8.))
-        .px(px(10.))
-        .py(px(4.))
-        .min_h(px(34.))
-        .rounded(px(11.))
-        .bg(theme.surface_container)
-        .border_1()
-        .border_color(theme.outline_variant.opacity(0.35))
-        .flex()
-        .flex_row()
+    let search_input = TextInput::new(&app.room_search_edit)
+        .label("채팅방 검색")
+        .placeholder("채팅방 검색...")
+        .plain()
+        .width(None)
+        .text_style(theme.small_style())
+        .height(26.0)
+        .on_edit(|app: &mut IrisChatApp| &mut app.room_search_edit)
+        .on_change(|app: &mut IrisChatApp, _| {
+            app.state.room_search_query = app.room_search_edit.text.clone();
+        })
+        .build(&theme.kit);
+
+    let search_box = row()
+        .key("sidebar-search-box")
+        .mx(10.0)
+        .mb(8.0)
+        .px(10.0)
+        .py(4.0)
+        .min_h(34.0)
+        .radius(11.0)
+        .fill(theme.surface_container)
+        .border(1.0, theme.outline_variant.alpha(0.35))
         .items_center()
-        .gap(px(6.))
-        .child(icon_svg(icons::SEARCH, px(14.), theme.on_surface_variant))
-        .child(
-            div().flex_1().min_w_0().child(
-                Input::new(room_search_input)
-                    .appearance(false)
-                    .bordered(false)
-                    .cleanable(true),
-            ),
-        );
+        .gap(6.0)
+        .child(icon_el(&icons::SEARCH, 14.0, theme.on_surface_variant))
+        .child(el().grow(1.0).shrink().min_w(0.0).child(search_input));
 
     // Room rows
-    let mut rooms_col = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .px(px(6.))
-        .pb(px(12.))
-        .w_full();
+    let mut rooms_col = col()
+        .key("sidebar-rooms-col")
+        .w_full()
+        .gap(2.0)
+        .px(6.0)
+        .pb(12.0);
 
     if filtered_ids.is_empty() {
         let empty_text = if state.rooms_by_id.is_empty() {
@@ -236,14 +202,16 @@ pub fn render_sidebar(
             "조건에 맞는 채팅방이 없습니다"
         };
         rooms_col = rooms_col.child(
-            div()
-                .px(px(12.))
-                .py(px(28.))
-                .flex()
+            row()
+                .w_full()
+                .px(12.0)
+                .py(28.0)
                 .justify_center()
-                .text_size(px(theme.small_px))
-                .text_color(theme.on_surface_variant)
-                .child(empty_text),
+                .child(
+                    text(empty_text)
+                        .font(theme.small_style())
+                        .color(theme.on_surface_variant),
+                ),
         );
     } else {
         for room_id in filtered_ids {
@@ -262,7 +230,7 @@ pub fn render_sidebar(
                 theme.on_surface
             };
             let sub_color = if is_selected {
-                theme.on_secondary_container.opacity(0.80)
+                theme.on_secondary_container.alpha(0.80)
             } else {
                 theme.on_surface_variant
             };
@@ -283,9 +251,9 @@ pub fn render_sidebar(
 
             let is_open = room.kind.is_open_chat();
             let chip_bg = if is_open {
-                theme.primary.opacity(0.16)
+                theme.primary.alpha(0.16)
             } else {
-                theme.outline.opacity(0.22)
+                theme.outline.alpha(0.22)
             };
             let chip_fg = if is_open {
                 theme.primary
@@ -301,145 +269,124 @@ pub fn render_sidebar(
                 None
             };
 
-            let row_hover_bg = theme.surface_container_high.opacity(0.85);
             let click_rid = room.id.clone();
-            let on_select = callbacks.on_select_room.clone();
             let ctx_rid = room.id.clone();
             let has_unread = room.unread_count > 0;
-            let on_ctx = callbacks.on_room_context_menu.clone();
 
-            let row = div()
-                .id(ElementId::Name(format!("room-row-{}", room.id).into()))
+            let mut top_line = row()
                 .w_full()
-                .flex()
-                .flex_row()
                 .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(9.))
-                .rounded(px(12.))
-                .cursor(CursorStyle::PointingHand)
-                .when(is_selected, |this| {
-                    this.bg(theme.secondary_container.opacity(0.82))
-                })
-                .when(!is_selected, |this| {
-                    this.hover(move |s| s.bg(row_hover_bg))
-                })
-                .on_click(move |_, window, cx| on_select(click_rid.clone(), window, cx))
-                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                    if has_unread {
-                        cx.stop_propagation();
-                        on_ctx(ctx_rid.clone(), event.position, window, cx);
-                    }
-                })
-                .child(render_avatar(42., &room.name, avatar_img, theme))
+                .gap(5.0)
+                .min_w(0.0)
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .flex_1()
-                        .min_w_0()
-                        // Top line: room name + kind chip + relative time
+                    text(room.name.clone())
+                        .font(theme.style(theme.base_px, 700.0))
+                        .color(name_color)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(1.0)
+                        .radius(999.0)
+                        .fill(chip_bg)
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(theme.base_px))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(name_color)
-                                        .child(room.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(999.))
-                                        .bg(chip_bg)
-                                        .text_color(chip_fg)
-                                        .text_size(px(theme.chip_px))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(room.kind.badge_label()),
-                                )
-                                .when(!time_text.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(theme.tiny_px))
-                                            .text_color(sub_color)
-                                            .child(time_text),
-                                    )
-                                }),
-                        )
-                        // Bottom line: last message preview + unread badge
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(theme.small_px))
-                                        .text_color(sub_color)
-                                        .child(preview),
-                                )
-                                .when_some(unread_text, |this, badge| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(7.))
-                                            .py(px(1.))
-                                            .min_w(px(20.))
-                                            .rounded(px(999.))
-                                            .bg(theme.primary)
-                                            .text_color(theme.on_primary)
-                                            .text_size(px(theme.tiny_px))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(badge),
-                                    )
-                                }),
+                            text(room.kind.badge_label())
+                                .font(theme.style(theme.chip_px, 700.0))
+                                .color(chip_fg),
                         ),
                 );
-            rooms_col = rooms_col.child(row);
+            if !time_text.is_empty() {
+                top_line = top_line.child(
+                    text(time_text)
+                        .font(theme.tiny_style())
+                        .color(sub_color),
+                );
+            }
+
+            let mut bottom_line = row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .min_w(0.0)
+                .child(
+                    text(preview)
+                        .font(theme.small_style())
+                        .color(sub_color)
+                        .grow(1.0)
+                        .truncate(),
+                );
+            if let Some(badge) = unread_text {
+                bottom_line = bottom_line.child(
+                    el().px(7.0)
+                        .py(1.0)
+                        .min_w(20.0)
+                        .radius(999.0)
+                        .center()
+                        .fill(theme.primary)
+                        .child(
+                            text(badge)
+                                .font(theme.style(theme.tiny_px, 800.0))
+                                .color(theme.on_primary),
+                        ),
+                );
+            }
+
+            let mut r = row()
+                .key(format!("room-row-{}", room.id))
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .py(9.0)
+                .radius(12.0)
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut IrisChatApp, tx: &mut Tx| {
+                    app.open_room(click_rid.clone(), None, true, tx);
+                })
+                .on_secondary_press(move |app: &mut IrisChatApp, pt, _| {
+                    if has_unread {
+                        app.open_room_context_menu(ctx_rid.clone(), [pt.x, pt.y]);
+                    }
+                })
+                .child(render_avatar(42.0, &room.name, avatar_img, theme))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(top_line)
+                        .child(bottom_line),
+                );
+
+            if is_selected {
+                r = r.fill(theme.secondary_container.alpha(0.82));
+            } else {
+                r = r.hover_fill(theme.surface_container_high.alpha(0.85));
+            }
+
+            rooms_col = rooms_col.child(r);
         }
     }
 
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .bg(theme.surface_container_low)
-        .text_color(theme.on_surface)
+    let scroller = col()
+        .key("sidebar-rooms-scroller")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(rooms_col)
+        .scroll_bar(&theme.kit);
+
+    col()
+        .key("sidebar-root")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(theme.surface_container_low)
         .child(header)
         .child(filter_bar)
         .child(search_box)
-        .child(
-            div()
-                .id("sidebar-rooms-scroller")
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(room_scroll_handle)
-                .vertical_scrollbar(room_scroll_handle)
-                .child(rooms_col),
-        )
-        .into_any_element()
+        .child(scroller)
 }
