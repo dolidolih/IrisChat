@@ -597,7 +597,8 @@ pub fn render_chat_pane(app: &IrisChatApp) -> El {
                 .child(icon_el(&icons::PLUS, 17.0, theme.on_surface_variant)),
         )
         .child(
-            el().grow(1.0)
+            el().key("composer-input-wrap")
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .py(2.0)

@@ -468,6 +468,9 @@ impl IrisChatApp {
                 limit,
             });
         }
+        if !self.settings_dialog.open && !self.search_dialog.open && (!self.state.is_mobile || navigate_mobile) {
+            tx.focus("composer-input", false);
+        }
     }
 
     fn mark_active_room_read_if_visible(&mut self) {
@@ -653,9 +656,7 @@ impl IrisChatApp {
     pub fn open_settings_dialog(&mut self, first_run: bool, tx: &mut Tx) {
         self.active_popup = ActivePopup::None;
         let current_url = self.state.config.iris_url.clone();
-        self.settings_url_edit.text = current_url;
-        let end = self.settings_url_edit.text.len();
-        self.settings_url_edit.set_caret(end);
+        self.settings_url_edit.replace_text(current_url);
         self.settings_dialog.open = true;
         self.settings_dialog.first_run = first_run || !self.state.config.has_iris_url();
         if self.settings_dialog.first_run {
@@ -831,7 +832,7 @@ impl IrisChatApp {
         }
     }
 
-    pub fn send_current_message(&mut self, _tx: &mut Tx) {
+    pub fn send_current_message(&mut self, tx: &mut Tx) {
         if self.state.sending {
             return;
         }
@@ -846,8 +847,11 @@ impl IrisChatApp {
         }
 
         let thread_id = self.state.reply_target.take().map(|r| r.thread_id);
-        self.composer_edit = TextEdit::default();
+        self.composer_edit.replace_text(String::new());
         self.state.sending = true;
+        // Keep focus and blinking caret inside the composer for uninterrupted follow-up typing
+        // (both after Enter submit and after clicking the Send button).
+        tx.focus("composer-input", false);
 
         if has_images {
             let mut images = Vec::with_capacity(self.state.pending_attachments.len());
@@ -2343,4 +2347,67 @@ fn is_supported_image_ext(path: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn composer_keeps_focus_and_accepts_typing_after_submit() {
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio");
+        let (cmd_tx, cmd_rx) = async_channel::unbounded::<UiCommand>();
+        let (_ev_tx, ev_rx) = async_channel::unbounded::<BackendEvent>();
+
+        let mut app = IrisChatApp::new(
+            AppConfig::default(),
+            cmd_tx,
+            ev_rx,
+            rt_tokio.handle().clone(),
+        );
+        apply_demo_scene(&mut app);
+
+        let mut rt = Runtime::new(app, IrisChatApp::view, (1140.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Focus composer and type first message
+        rt.update(|_, tx| tx.focus("composer-input", false));
+        rt.frame(0.016);
+        assert!(rt.state.composer_edit.focused, "composer should be focused");
+
+        rt.key(KeyEvent {
+            key: Key::Text("안녕".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.state.composer_edit.text, "안녕");
+
+        // Press Enter to submit
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.048);
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::SendText { text, .. }) if text == "안녕"),
+            "first message should be dispatched"
+        );
+        assert_eq!(rt.state.composer_edit.text, "");
+        assert!(
+            rt.state.composer_edit.focused,
+            "composer must stay focused with cursor visible after sending"
+        );
+
+        // Immediately type follow-up message without re-clicking
+        rt.key(KeyEvent {
+            key: Key::Text("계속 입력".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.064);
+        assert_eq!(rt.state.composer_edit.text, "계속 입력");
+    }
 }
