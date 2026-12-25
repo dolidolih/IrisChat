@@ -2410,4 +2410,131 @@ mod tests {
         rt.frame(0.064);
         assert_eq!(rt.state.composer_edit.text, "계속 입력");
     }
+
+    #[test]
+    fn bubble_wraps_long_list_items_and_supports_multiline_selection() {
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio");
+        let (cmd_tx, _cmd_rx) = async_channel::unbounded::<UiCommand>();
+        let (_ev_tx, ev_rx) = async_channel::unbounded::<BackendEvent>();
+
+        let mut app = IrisChatApp::new(
+            AppConfig::default(),
+            cmd_tx,
+            ev_rx,
+            rt_tokio.handle().clone(),
+        );
+        apply_demo_scene(&mut app);
+        app.state.is_mobile = true;
+        app.state.mobile_page = MobilePage::Chat;
+
+        let now = chrono::Local::now().timestamp();
+        let multi_line_body = "\
+안녕하세요~\n\
+오랜만에 문의드립니다..\n\
+1. 첫 번째 질문 항목입니다.\n\
+2. 누군가 악의적인 신고인지 아니면 정말 시스템 자체 탐지인지 구분할 수 있는 방법이 있는지 궁금합니다.\n\
+3. https://example.com/very/long/unbroken/path/segment/abcdefghijklmnopqrstuvwxyz0123456789\n\
+도움 주시면 감사하겠습니다.";
+
+        app.state.replace_messages(
+            vec![ChatMessage {
+                row_id: 6001,
+                log_id: 6001,
+                room_id: "1001".into(),
+                room_name: Some("개발팀 오픈채팅".into()),
+                user_id: 201,
+                sender_name: "박지현".into(),
+                msg_type: 1,
+                created_at: now,
+                is_mine: false,
+                is_deleted: false,
+                origin: "MSG".into(),
+                content: MessageContent::Text(multi_line_body.into()),
+                quote: None,
+            }],
+            false,
+            None,
+        );
+
+        let mut rt = Runtime::new(app, IrisChatApp::view, (460.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let bubble = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bubble-6001"))
+            .expect("bubble-6001 must exist");
+        let bubble_right = bubble.rect[0] + bubble.rect[2];
+
+        // 1. Verify NO block or list item overflows past the bubble's right edge
+        for key in [
+            "msg-txt-6001-b0",
+            "msg-txt-6001-b1",
+            "msg-txt-6001-b2-t",
+            "msg-txt-6001-b3-t",
+            "msg-txt-6001-b4-t",
+            "msg-txt-6001-b5",
+        ] {
+            let item = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected element {key}"));
+            let item_right = item.rect[0] + item.rect[2];
+            assert!(
+                item_right <= bubble_right + 0.5,
+                "element {key} overflowed bubble right edge: item_right={item_right} > bubble_right={bubble_right} (rect={:?}, bubble={:?})",
+                item.rect,
+                bubble.rect
+            );
+        }
+
+        // 2. Verify long numbered item and unbroken URL actually wrapped onto multiple lines
+        let fourth = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("msg-txt-6001-b3-t"))
+            .unwrap();
+        let fifth = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("msg-txt-6001-b4-t"))
+            .unwrap();
+        assert!(
+            fourth.rect[3] > 36.0,
+            "long numbered item should wrap across multiple lines, rect={:?}",
+            fourth.rect
+        );
+        assert!(
+            fifth.rect[3] > 36.0,
+            "long unbroken URL should wrap across multiple lines, rect={:?}",
+            fifth.rect
+        );
+
+        // 3. Verify dragging from first paragraph down into numbered list item selects across lines
+        let first = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("msg-txt-6001-b0"))
+            .unwrap();
+
+        rt.pointer_down(first.rect[0] + 4.0, first.rect[1] + 6.0);
+        rt.frame(0.016);
+        rt.pointer_move(
+            fourth.rect[0] + fourth.rect[2] * 0.6,
+            fourth.rect[1] + fourth.rect[3] - 4.0,
+        );
+        rt.frame(0.032);
+        rt.pointer_up(
+            fourth.rect[0] + fourth.rect[2] * 0.6,
+            fourth.rect[1] + fourth.rect[3] - 4.0,
+        );
+        rt.frame(0.048);
+
+        let selected = rt
+            .selected_text()
+            .expect("dragging inside bubble must select text");
+        assert!(
+            selected.contains("안녕하세요") && selected.contains("오랜만에") && selected.contains("1. "),
+            "expected multi-line selection spanning paragraphs and numbered list, got: {selected:?}"
+        );
+    }
 }

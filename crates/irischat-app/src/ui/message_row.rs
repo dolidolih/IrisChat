@@ -376,7 +376,12 @@ pub fn render_message_row(
         MessageContent::System(_) => {}
     }
 
-    let mut bubble_wrapper = el().shrink().min_w(0.0).max_w(540.0).child(bubble);
+    let mut bubble_wrapper = col()
+        .key(format!("bubble-{}", msg.log_id))
+        .shrink()
+        .min_w(0.0)
+        .max_w(540.0)
+        .child(bubble);
     if shake_offset_px.abs() > 0.1 {
         bubble_wrapper = bubble_wrapper.ml(shake_offset_px);
     }

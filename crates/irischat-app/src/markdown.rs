@@ -14,7 +14,11 @@ pub fn render_markdown(
 ) -> El {
     let prefix = key_prefix.into();
     let blocks = parse_markdown_blocks(src);
-    let mut root = col().key(prefix.clone()).min_w(0.0).gap(6.0);
+    let mut root = col()
+        .key(prefix.clone())
+        .min_w(0.0)
+        .gap(6.0)
+        .selection_group(true);
 
     for (bi, block) in blocks.into_iter().enumerate() {
         let block_key = format!("{prefix}-b{bi}");
@@ -37,27 +41,32 @@ pub fn render_markdown(
             }
             MdBlock::UnorderedItem { indent, spans } => {
                 let indent_px = (indent.len() as f32) * 6.0;
+                let copy_prefix = format!("{indent}- ");
                 root = root.child(
                     row()
                         .key(block_key.clone())
-                        .w_full()
                         .min_w(0.0)
                         .pl(indent_px)
                         .gap(6.0)
+                        .items_start()
                         .child(
                             text("•")
                                 .font(theme.style(font_px, 600.0))
                                 .color(fg.alpha(0.75)),
                         )
-                        .child(el().grow(1.0).shrink().min_w(0.0).child(render_inlines(
-                            format!("{block_key}-t"),
-                            &spans,
-                            theme,
-                            is_mine,
-                            fg,
-                            font_px,
-                            false,
-                        ))),
+                        .child(
+                            render_inlines(
+                                format!("{block_key}-t"),
+                                &spans,
+                                theme,
+                                is_mine,
+                                fg,
+                                font_px,
+                                false,
+                            )
+                            .shrink()
+                            .copy_prefix(copy_prefix),
+                        ),
                 );
             }
             MdBlock::OrderedItem {
@@ -66,34 +75,38 @@ pub fn render_markdown(
                 spans,
             } => {
                 let indent_px = (indent.len() as f32) * 6.0;
+                let copy_prefix = format!("{indent}{number}. ");
                 root = root.child(
                     row()
                         .key(block_key.clone())
-                        .w_full()
                         .min_w(0.0)
                         .pl(indent_px)
                         .gap(6.0)
+                        .items_start()
                         .child(
                             text(format!("{number}."))
                                 .font(theme.style(font_px, 600.0))
                                 .color(fg.alpha(0.75)),
                         )
-                        .child(el().grow(1.0).shrink().min_w(0.0).child(render_inlines(
-                            format!("{block_key}-t"),
-                            &spans,
-                            theme,
-                            is_mine,
-                            fg,
-                            font_px,
-                            false,
-                        ))),
+                        .child(
+                            render_inlines(
+                                format!("{block_key}-t"),
+                                &spans,
+                                theme,
+                                is_mine,
+                                fg,
+                                font_px,
+                                false,
+                            )
+                            .shrink()
+                            .copy_prefix(copy_prefix),
+                        ),
                 );
             }
             MdBlock::Blockquote(spans) => {
                 root = root.child(
                     col()
                         .key(block_key.clone())
-                        .w_full()
                         .min_w(0.0)
                         .pl(10.0)
                         .py(3.0)
@@ -114,7 +127,6 @@ pub fn render_markdown(
                 let code = lines.join("\n");
                 let mut box_col = col()
                     .key(block_key.clone())
-                    .w_full()
                     .min_w(0.0)
                     .px(10.0)
                     .py(8.0)
@@ -134,9 +146,11 @@ pub fn render_markdown(
                 box_col = box_col.child(
                     text(code)
                         .key(format!("{block_key}-code"))
+                        .min_w(0.0)
                         .font(theme.mono_style((font_px - 1.0).max(11.0)))
                         .color(fg)
                         .wrap()
+                        .wrap_anywhere()
                         .selectable(true),
                 );
                 root = root.child(box_col);
@@ -300,6 +314,7 @@ fn render_inlines(
         .font(theme.style(font_px, if force_bold { 700.0 } else { 400.0 }))
         .color(fg)
         .wrap()
+        .wrap_anywhere()
         .selectable(true);
 
     if !links.is_empty() {
