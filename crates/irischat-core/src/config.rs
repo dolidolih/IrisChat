@@ -8,6 +8,18 @@ pub const APP_ID: &str = "dev.dolidoli.irischat";
 pub const MIN_SIDEBAR_WIDTH: i32 = 220;
 pub const MAX_SIDEBAR_WIDTH: i32 = 520;
 pub const DEFAULT_SIDEBAR_WIDTH: i32 = 310;
+pub const MIN_UI_ZOOM: f32 = 0.5;
+pub const MAX_UI_ZOOM: f32 = 2.5;
+pub const DEFAULT_UI_ZOOM: f32 = 1.0;
+pub const UI_ZOOM_STEP: f32 = 0.1;
+
+pub fn clamp_ui_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return DEFAULT_UI_ZOOM;
+    }
+    let snapped = (zoom * 100.0).round() / 100.0;
+    snapped.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +31,7 @@ pub struct AppConfig {
     pub show_plus_chat_in_regular: bool,
     pub show_sidebar: bool,
     pub sidebar_width: i32,
+    pub ui_zoom: f32,
     pub page_size: usize,
     #[serde(alias = "dms_theme_sync")]
     pub system_theme_sync: bool,
@@ -35,6 +48,7 @@ impl Default for AppConfig {
             show_plus_chat_in_regular: true,
             show_sidebar: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            ui_zoom: DEFAULT_UI_ZOOM,
             page_size: 50,
             system_theme_sync: true,
             last_room_id: None,
@@ -72,6 +86,7 @@ impl AppConfig {
             cfg.sidebar_width = cfg
                 .sidebar_width
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            cfg.ui_zoom = clamp_ui_zoom(cfg.ui_zoom);
             if cfg.page_size == 0 || cfg.page_size > 100 {
                 cfg.page_size = 50;
             }

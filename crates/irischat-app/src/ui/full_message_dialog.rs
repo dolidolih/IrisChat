@@ -1,6 +1,7 @@
 use crate::assets::{icon_el, icons};
 use crate::markdown::render_markdown;
 use crate::ui::app::IrisChatApp;
+use irischat_core::config::{UI_ZOOM_STEP, clamp_ui_zoom};
 use irischat_core::formatting::format_full_datetime;
 use rune::{Cursor, Cx, El, Key, KeyEvent, ScrollSpec, SharedWindowSpec, Tx, col, el, row, text};
 use rune_kit_core::ScrollBar;
@@ -50,7 +51,19 @@ pub fn open_full_message_window(
     tx.open_shared_window(spec);
 }
 
-fn handle_full_message_key(_app: &mut IrisChatApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn handle_full_message_key(app: &mut IrisChatApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('=') || ev.is_command('+') {
+        app.adjust_ui_zoom(UI_ZOOM_STEP, tx);
+        return true;
+    }
+    if ev.is_command('-') || ev.is_command('_') {
+        app.adjust_ui_zoom(-UI_ZOOM_STEP, tx);
+        return true;
+    }
+    if ev.is_command('0') {
+        app.reset_ui_zoom(tx);
+        return true;
+    }
     if ev.key == Key::Escape {
         tx.close_window();
         return true;
@@ -58,7 +71,8 @@ fn handle_full_message_key(_app: &mut IrisChatApp, ev: &KeyEvent, tx: &mut Tx) -
     false
 }
 
-fn render_full_message_window(app: &IrisChatApp, _cx: &mut Cx<IrisChatApp>) -> El {
+fn render_full_message_window(app: &IrisChatApp, cx: &mut Cx<IrisChatApp>) -> El {
+    cx.zoom(clamp_ui_zoom(app.state.config.ui_zoom));
     let fm = &app.full_message;
     let theme = &app.state.ui_theme;
 

@@ -50,6 +50,7 @@ Add `--json` to any subcommand for machine-readable JSON output.
 | `Ctrl+F` | `⌘F` | Search in current room |
 | `Ctrl+,` | `⌘,` | Open Settings |
 | `F9` / `Ctrl+\` | `F9` / `⌘\` | Toggle sidebar (desktop) / Back to rooms (mobile) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `⌘=` / `⌘-` / `⌘0` | UI zoom in / out / reset (50%–250%) |
 | `Ctrl+Q` | `⌘Q` | Quit application |
 | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` | Send message / Insert newline |
 | `Ctrl+V` | `⌘V` | Paste clipboard image, file, or text |

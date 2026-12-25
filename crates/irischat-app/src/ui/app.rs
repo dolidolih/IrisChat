@@ -15,7 +15,8 @@ use crate::ui::settings_dialog::{
 use crate::ui::sidebar::render_sidebar;
 use irischat_core::backend::{BackendEvent, UiCommand};
 use irischat_core::config::{
-    AppConfig, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, normalize_base_url,
+    AppConfig, DEFAULT_UI_ZOOM, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, UI_ZOOM_STEP, clamp_ui_zoom,
+    normalize_base_url,
 };
 use irischat_core::iris::{
     ChatMessage, MessageContent, OPEN_CHAT_BIT, PhotoItem, QuotedMessage, RoomFilter, RoomKind,
@@ -202,7 +203,7 @@ impl IrisChatApp {
             && clock_secs >= save_at
         {
             app.sidebar_save_at = None;
-            let _ = app.state.config.save();
+            app.save_config();
         }
 
         // Shake & highlight animation timers
@@ -253,9 +254,38 @@ impl IrisChatApp {
         if self.last_physical_width == 0 {
             return;
         }
-        let logical_w = (self.last_physical_width as f64 / self.scale_factor.max(0.5)) as f32;
+        let zoom = clamp_ui_zoom(self.state.config.ui_zoom);
+        let logical_w =
+            (self.last_physical_width as f64 / (self.scale_factor.max(0.5) * f64::from(zoom)))
+                as f32;
         self.state.breakpoint_narrow = logical_w <= MOBILE_BREAKPOINT_PX;
         self.state.is_mobile = self.state.breakpoint_narrow || !self.state.config.show_sidebar;
+    }
+
+    fn save_config(&self) {
+        #[cfg(not(test))]
+        {
+            let _ = self.state.config.save();
+        }
+    }
+
+    pub fn adjust_ui_zoom(&mut self, delta: f32, tx: &mut Tx) {
+        let next = clamp_ui_zoom(self.state.config.ui_zoom + delta);
+        if (next - self.state.config.ui_zoom).abs() < 0.001 {
+            self.show_toast(format!("화면 배율 {:.0}%", next * 100.0), tx);
+            return;
+        }
+        self.state.config.ui_zoom = next;
+        self.sync_responsive_breakpoint();
+        self.save_config();
+        self.show_toast(format!("화면 배율 {:.0}%", next * 100.0), tx);
+    }
+
+    pub fn reset_ui_zoom(&mut self, tx: &mut Tx) {
+        self.state.config.ui_zoom = DEFAULT_UI_ZOOM;
+        self.sync_responsive_breakpoint();
+        self.save_config();
+        self.show_toast("화면 배율 100%", tx);
     }
 
     pub fn on_key_capture(app: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -273,6 +303,18 @@ impl IrisChatApp {
                     app.composer_edit.insert(content.text());
                 }
             });
+            return true;
+        }
+        if ev.is_command('=') || ev.is_command('+') {
+            app.adjust_ui_zoom(UI_ZOOM_STEP, tx);
+            return true;
+        }
+        if ev.is_command('-') || ev.is_command('_') {
+            app.adjust_ui_zoom(-UI_ZOOM_STEP, tx);
+            return true;
+        }
+        if ev.is_command('0') {
+            app.reset_ui_zoom(tx);
             return true;
         }
         if ev.key == Key::Function(9) || ev.is_command('\\') {
@@ -418,7 +460,7 @@ impl IrisChatApp {
         if can_mark_read {
             if self.state.config.last_room_id.as_deref() != Some(room_id.as_str()) {
                 self.state.config.last_room_id = Some(room_id.clone());
-                let _ = self.state.config.save();
+                self.save_config();
             }
             if room_last_log_id > 0 {
                 if let Some(r) = self.state.rooms_by_id.get_mut(&room_id) {
@@ -674,7 +716,7 @@ impl IrisChatApp {
         let normalized = normalize_base_url(&raw);
         let url_changed = self.state.config.iris_url != normalized;
         self.state.config.iris_url = normalized.clone();
-        let _ = self.state.config.save();
+        self.save_config();
 
         if normalized.is_empty() {
             self.settings_dialog.test_status =
@@ -709,7 +751,7 @@ impl IrisChatApp {
     pub fn toggle_system_theme_sync(&mut self) {
         let next_val = !self.state.config.system_theme_sync;
         self.state.config.system_theme_sync = next_val;
-        let _ = self.state.config.save();
+        self.save_config();
         let prefer_dark = self.last_system_dark.unwrap_or(true);
         let next = if next_val {
             AppTheme::load_from_system(prefer_dark)
@@ -721,18 +763,18 @@ impl IrisChatApp {
 
     pub fn toggle_notifications(&mut self) {
         self.state.config.notifications_enabled = !self.state.config.notifications_enabled;
-        let _ = self.state.config.save();
+        self.save_config();
     }
 
     pub fn toggle_plus_chat_in_regular(&mut self) {
         self.state.config.show_plus_chat_in_regular = !self.state.config.show_plus_chat_in_regular;
-        let _ = self.state.config.save();
+        self.save_config();
     }
 
     pub fn toggle_show_sidebar(&mut self) {
         let next = !self.state.config.show_sidebar;
         self.state.config.show_sidebar = next;
-        let _ = self.state.config.save();
+        self.save_config();
         self.state.sidebar_visible = next;
         self.state.is_mobile = self.state.breakpoint_narrow || !next;
     }
@@ -2023,6 +2065,7 @@ impl IrisChatApp {
     }
 
     pub fn view(app: &Self, cx: &mut Cx<Self>) -> El {
+        cx.zoom(clamp_ui_zoom(app.state.config.ui_zoom));
         let (vp_w, _) = cx.window_size();
         let narrow = vp_w > 0.0 && vp_w <= MOBILE_BREAKPOINT_PX;
         let is_mobile = narrow || !app.state.config.show_sidebar;
@@ -2079,7 +2122,7 @@ impl IrisChatApp {
                                             app.state.config.sidebar_width =
                                                 app.resize_start_width.round() as i32;
                                         } else {
-                                            let _ = app.state.config.save();
+                                            app.save_config();
                                         }
                                         app.sidebar_save_at = None;
                                     }
@@ -2536,5 +2579,53 @@ mod tests {
             selected.contains("안녕하세요") && selected.contains("오랜만에") && selected.contains("1. "),
             "expected multi-line selection spanning paragraphs and numbered list, got: {selected:?}"
         );
+    }
+
+    #[test]
+    fn command_zoom_shortcuts_scale_and_reset_ui_zoom() {
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio");
+        let (cmd_tx, _cmd_rx) = async_channel::unbounded::<UiCommand>();
+        let (_ev_tx, ev_rx) = async_channel::unbounded::<BackendEvent>();
+
+        let mut app = IrisChatApp::new(
+            AppConfig::default(),
+            cmd_tx,
+            ev_rx,
+            rt_tokio.handle().clone(),
+        );
+        apply_demo_scene(&mut app);
+
+        let mut rt = Runtime::new(app, IrisChatApp::view, (1140.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!((rt.zoom() - 1.0).abs() < 0.001);
+
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let send_shortcut = |rt: &mut Runtime<IrisChatApp>, key: Key, t: f64| {
+            let ev = KeyEvent { key, mods: cmd };
+            rt.update(move |app, tx| {
+                assert!(IrisChatApp::on_key_capture(app, &ev, tx));
+            });
+            rt.frame(t);
+        };
+
+        // Zoom in with Ctrl/Cmd+= and Ctrl/Cmd++
+        send_shortcut(&mut rt, Key::Command('='), 0.016);
+        assert!((rt.zoom() - 1.1).abs() < 0.001);
+
+        send_shortcut(&mut rt, Key::Command('+'), 0.032);
+        assert!((rt.zoom() - 1.2).abs() < 0.001);
+
+        // Zoom out with Ctrl/Cmd+-
+        send_shortcut(&mut rt, Key::Command('-'), 0.048);
+        assert!((rt.zoom() - 1.1).abs() < 0.001);
+
+        // Reset with Ctrl/Cmd+0
+        send_shortcut(&mut rt, Key::Command('0'), 0.064);
+        assert!((rt.zoom() - 1.0).abs() < 0.001);
     }
 }

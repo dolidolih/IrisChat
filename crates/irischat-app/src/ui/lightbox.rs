@@ -124,6 +124,18 @@ fn handle_lightbox_key(app: &mut IrisChatApp, ev: &KeyEvent, tx: &mut Tx) -> boo
         copy_lightbox_image(app, tx);
         return true;
     }
+    if ev.is_command('=') || ev.is_command('+') {
+        app.lightbox.zoom.zoom_by(BUTTON_ZOOM_FACTOR, tx);
+        return true;
+    }
+    if ev.is_command('-') || ev.is_command('_') {
+        app.lightbox.zoom.zoom_by(1.0 / BUTTON_ZOOM_FACTOR, tx);
+        return true;
+    }
+    if ev.is_command('0') {
+        app.lightbox.zoom.fit(tx);
+        return true;
+    }
     match &ev.key {
         Key::Escape => {
             app.lightbox.image = None;
