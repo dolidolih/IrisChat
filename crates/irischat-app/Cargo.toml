@@ -10,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 irischat-core = { path = "../irischat-core" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8", features = ["native-file-dialog"] }
-rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "e7011bc5920ac26801fb1a38e8cc6e5b82abb6a8", default-features = false, features = ["markdown", "zoom-pan"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "700d8b338ddfba20996ddef1f444b7e78ae9342c", features = ["native-file-dialog"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "700d8b338ddfba20996ddef1f444b7e78ae9342c", default-features = false, features = ["markdown", "zoom-pan"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
